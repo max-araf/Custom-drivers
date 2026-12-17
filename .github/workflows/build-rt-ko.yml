@@ -1,0 +1,205 @@
+name: Build rt_driver.ko
+
+# ---------------------------------------------------------------------------
+# Builds rt_driver.ko (and optionally rtctl) for a 4.19.325-Darknight Exynos850
+# kernel, on GitHub's runners, with clang.
+#
+# Why a full kernel build is involved: the module must agree with the running
+# kernel on two things that only the *kernel build* can tell you:
+#   1. vermagic  -> 4.19.325-Darknight SMP preempt mod_unload modversions aarch64
+#                    (depends on CONFIG_LOCALVERSION, SMP, PREEMPT, MODVERSIONS)
+#   2. symbol CRCs (CONFIG_MODVERSIONS=y) -> Module.symvers, produced when
+#      vmlinux is linked.
+# So: either let this workflow build vmlinux once (slow, ~20-40 min, accurate),
+# or feed it your own Module.symvers (fast, 2 min) via the symvers_b64 input.
+# ---------------------------------------------------------------------------
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 'Kernel source repo your boot.img was built from'
+        default: 'Samsung-Galaxy-A13-A135F-Development/android_kernel_samsung_exynos850'
+        required: true
+      kernel_ref:
+        description: 'Branch / tag / commit of that kernel'
+        default: 'lineage-24.0'
+        required: true
+      defconfig:
+        description: 'defconfig name (arch/arm64/configs/<name>)'
+        default: 'exynos850-a13nsxx_defconfig'
+        required: true
+      localversion:
+        description: 'CONFIG_LOCALVERSION - must equal the suffix in /proc/version'
+        default: '-Darknight'
+        required: true
+      expected_vermagic:
+        description: 'Exact vermagic string your kernel expects'
+        default: '4.19.325-Darknight SMP preempt mod_unload modversions aarch64'
+        required: true
+      config_b64:
+        description: 'Optional: base64 of your exact .config (from /proc/config.gz)'
+        default: ''
+        required: false
+      symvers_b64:
+        description: 'Optional: base64 of Module.symvers from your own kernel build (skips vmlinux build)'
+        default: ''
+        required: false
+      build_vmlinux:
+        description: 'Build vmlinux to generate Module.symvers (only if symvers_b64 is empty)'
+        default: 'true'
+        required: true
+      toolchain_url:
+        description: 'Optional clang tarball URL (e.g. your Neutron clang release). Empty = distro clang.'
+        default: ''
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-ko:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      ARCH: arm64
+      OUT: out
+
+    steps:
+      - name: Checkout driver source
+        uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: Checkout kernel tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.kernel_repo }}
+          ref: ${{ inputs.kernel_ref }}
+          path: kernel
+          fetch-depth: 1
+          submodules: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bc bison flex libssl-dev \
+            python3 zip unzip kmod clang lld llvm
+
+      - name: Toolchain
+        id: tc
+        run: |
+          if [ -n "${{ inputs.toolchain_url }}" ]; then
+            echo "Downloading custom toolchain ..."
+            curl -sSL -o tc.tar.gz "${{ inputs.toolchain_url }}"
+            mkdir -p "$RUNNER_TEMP/tc"
+            tar xf tc.tar.gz -C "$RUNNER_TEMP/tc"
+            BIN=$(dirname "$(find "$RUNNER_TEMP/tc" -type f -name clang | head -n1)")
+            echo "bin=$BIN" >> "$GITHUB_OUTPUT"
+            "$BIN/clang" --version | head -n2
+          else
+            echo "bin=$(dirname "$(readlink -f "$(which clang)")")" >> "$GITHUB_OUTPUT"
+            clang --version | head -n2
+          fi
+
+      - name: Configure kernel
+        working-directory: kernel
+        run: |
+          set -e
+          MAKE_ARGS="ARCH=$ARCH O=$OUT CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu-"
+
+          if [ -n "${{ inputs.config_b64 }}" ]; then
+            echo "Using supplied .config (bit-exact device config)"
+            echo "${{ inputs.config_b64 }}" | base64 -d > "$OUT/.config" 2>/dev/null || {
+              mkdir -p "$OUT"; echo "${{ inputs.config_b64 }}" | base64 -d > "$OUT/.config"; }
+            make $MAKE_ARGS olddefconfig
+          else
+            make $MAKE_ARGS "${{ inputs.defconfig }}"
+          fi
+
+          # Force the local version: this is what the "-Darknight" suffix in
+          # vermagic comes from.  Without it the module is rejected on load.
+          ./scripts/config --file "$OUT/.config" --set-str LOCALVERSION "${{ inputs.localversion }}"
+          ./scripts/config --file "$OUT/.config" --set-str LOCALVERSION_AUTO n
+          # Keep MODVERSIONS state in sync with the device probe (it is =y there).
+          ./scripts/config --file "$OUT/.config" --enable MODVERSIONS
+          make $MAKE_ARGS olddefconfig
+
+          echo "--- kernelrelease ---"
+          make $MAKE_ARGS -s kernelrelease
+
+      - name: Provide Module.symvers
+        working-directory: kernel
+        run: |
+          set -e
+          if [ -n "${{ inputs.symvers_b64 }}" ]; then
+            echo "${{ inputs.symvers_b64 }}" | base64 -d > Module.symvers
+            echo "Using supplied Module.symvers ($(wc -l < Module.symvers) symbols)"
+          elif [ "${{ inputs.build_vmlinux }}" = "true" ]; then
+            echo "Building vmlinux to generate real CRCs (this is the slow, correct path)"
+            make -j"$(nproc)" ARCH=$ARCH O=$OUT CC=clang LD=ld.lld AR=llvm-ar \
+              NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+              CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- \
+              KCFLAGS="-Wno-error" vmlinux
+            cp "$OUT/Module.symvers" Module.symvers
+            echo "vmlinux built, $(wc -l < Module.symvers) symbols"
+          else
+            echo "::warning::no symvers and build_vmlinux=false - the .ko will fail the CRC check"
+          fi
+
+      - name: Build rt_driver.ko
+        working-directory: kernel
+        run: |
+          set -e
+          make -j"$(nproc)" ARCH=$ARCH O=$OUT CC=clang LD=ld.lld AR=llvm-ar \
+            NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- CLANG_TRIPLE=aarch64-linux-gnu- \
+            KCFLAGS="-Wno-error" M="$GITHUB_WORKSPACE/src/driver" modules
+
+      - name: Verify ABI of the result
+        run: |
+          set -e
+          KO="$GITHUB_WORKSPACE/src/driver/rt_driver.ko"
+          test -s "$KO" || { echo "::error::rt_driver.ko was not produced"; exit 1; }
+
+          VERMAGIC=$(modinfo -F vermagic "$KO")
+          echo "built   vermagic: $VERMAGIC"
+          echo "expected vermagic: ${{ inputs.expected_vermagic }}"
+          if [ "$VERMAGIC" != "${{ inputs.expected_vermagic }}" ]; then
+            echo "::error::VERMAGIC MISMATCH - the module would be rejected by insmod."
+            echo "Your running kernel expects: ${{ inputs.expected_vermagic }}"
+            echo "Read it off the device with:  cat /proc/version | cut -d' ' -f3"
+            echo "                    and:      unzip -p /vendor/lib/modules/foo.ko | strings | grep vermagic"
+            exit 1
+          fi
+
+          echo "--- license / description ---"
+          modinfo -F license "$KO"; modinfo -F description "$KO" || true
+          echo "--- module_layout CRC (must equal the kernel's) ---"
+          modprobe --dump-modversions "$KO" | head -n 3
+          modprobe --dump-modversions "$KO" | grep -w module_layout || true
+
+          cp "$KO" "$GITHUB_WORKSPACE/rt_driver.ko"
+          cp "$GITHUB_WORKSPACE/src/tools/rt_load.sh" "$GITHUB_WORKSPACE/rt_load.sh" 2>/dev/null || true
+
+      - name: Build rtctl (static aarch64, zig)
+        continue-on-error: true
+        run: |
+          set -e
+          curl -sSL -o zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          tar xf zig.tar.xz
+          ./zig-linux-x86_64-0.13.0/zig cc -target aarch64-linux-musl -static -O2 \
+            -o "$GITHUB_WORKSPACE/rtctl" src/userspace/rtctl.c
+          file "$GITHUB_WORKSPACE/rtctl" || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rt-driver-ko
+          if-no-files-found: error
+          path: |
+            rt_driver.ko
+            rt_load.sh
+            rtctl
