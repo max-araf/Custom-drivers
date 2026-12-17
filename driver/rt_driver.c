@@ -102,10 +102,16 @@ static unsigned long rt_sym(const char *name)
 }
 
 /* kallsyms_lookup_name() is not exported here: recover it with a kprobe. */
+static unsigned long kls_addr;
+module_param(kls_addr, ulong, 0444);
+
 static unsigned long rt_resolve_kls(void)
 {
 	struct kprobe kp;
-	unsigned long addr = 0;
+	unsigned long addr = kls_addr;
+
+	if (addr)
+		return addr;
 
 	memset(&kp, 0, sizeof(kp));
 	kp.symbol_name = "kallsyms_lookup_name";
@@ -115,6 +121,7 @@ static unsigned long rt_resolve_kls(void)
 	}
 	return addr;
 }
+
 
 /* ===================================================================== */
 /* sys_call_table patching                                               */
