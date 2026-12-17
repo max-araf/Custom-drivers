@@ -124,7 +124,9 @@ jobs:
           # Force the local version: this is what the "-Darknight" suffix in
           # vermagic comes from.  Without it the module is rejected on load.
           ./scripts/config --file "$OUT/.config" --set-str LOCALVERSION "${{ inputs.localversion }}"
-          ./scripts/config --file "$OUT/.config" --set-str LOCALVERSION_AUTO n
+                    ./scripts/config --file "$OUT/.config" --disable LOCALVERSION_AUTO
+          touch .scmversion
+
           # Keep MODVERSIONS state in sync with the device probe (it is =y there).
           ./scripts/config --file "$OUT/.config" --enable MODVERSIONS
           make $MAKE_ARGS olddefconfig
