@@ -133,43 +133,56 @@ static rt_syscall_fn rt_orig_ioctl;
 static rt_syscall_fn rt_orig_getdents64;
 static rt_syscall_fn rt_orig_openat;
 
-static int rt_patch_syscall(int nr, rt_syscall_fn fn, rt_syscall_fn *orig)
-{
-	unsigned long slot, page;
-	int ret;
 
-	if (!rt_sct || !rt_set_memory_rw || !rt_set_memory_ro)
+#include <linux/vmalloc.h>
+
+static int rt_write_sct(int nr, unsigned long val, rt_syscall_fn *orig)
+{
+	unsigned long slot, page, off;
+	u64 *kvo;
+	phys_addr_t pa;
+	struct page *pg;
+	void *rw;
+
+	if (!rt_sct)
 		return -ENOSYS;
 	if (nr < 0 || nr >= __NR_syscalls)
 		return -EINVAL;
 
+	kvo = (u64 *)rt_sym("kimage_voffset");
+	if (!kvo)
+		return -ENOENT;
+
 	slot = (unsigned long)&rt_sct[nr];
 	page = slot & PAGE_MASK;
+	off = slot & ~PAGE_MASK;
+	pa = page - *kvo;
+	if (!pfn_valid(pa >> PAGE_SHIFT))
+		return -EFAULT;
 
-	ret = rt_set_memory_rw(page, 1);
-	if (ret)
-		return ret;
+	pg = pfn_to_page(pa >> PAGE_SHIFT);
+	rw = vmap(&pg, 1, VM_MAP, PAGE_KERNEL);
+	if (!rw)
+		return -ENOMEM;
 
-	*orig = (rt_syscall_fn)READ_ONCE(rt_sct[nr]);
-	WRITE_ONCE(rt_sct[nr], (unsigned long)fn);
+	if (orig)
+		*orig = (rt_syscall_fn)READ_ONCE(*(unsigned long *)((char *)rw + off));
+	WRITE_ONCE(*(unsigned long *)((char *)rw + off), val);
+	smp_wmb();
+	vunmap(rw);
+	return 0;
+}
 
-	ret = rt_set_memory_ro(page, 1);
-	return ret;
+static int rt_patch_syscall(int nr, rt_syscall_fn fn, rt_syscall_fn *orig)
+{
+	return rt_write_sct(nr, (unsigned long)fn, orig);
 }
 
 static void rt_restore_syscall(int nr, rt_syscall_fn orig)
 {
-	unsigned long slot, page;
-
-	if (!rt_sct || !rt_set_memory_rw || !rt_set_memory_ro || !orig)
+	if (!orig)
 		return;
-
-	slot = (unsigned long)&rt_sct[nr];
-	page = slot & PAGE_MASK;
-	if (rt_set_memory_rw(page, 1) == 0) {
-		WRITE_ONCE(rt_sct[nr], (unsigned long)orig);
-		rt_set_memory_ro(page, 1);
-	}
+	rt_write_sct(nr, (unsigned long)orig, NULL);
 }
 
 /* ===================================================================== */
