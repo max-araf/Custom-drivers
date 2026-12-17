@@ -67,9 +67,11 @@ jobs:
 
     steps:
       - name: Checkout driver source
-        uses: actions/checkout@v4
-        with:
-          path: src
+        run: |
+          rm -rf src
+          git clone --depth=1 --branch "${{ github.ref_name }}" \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" src
+
 
       - name: Checkout kernel tree
         uses: actions/checkout@v4
