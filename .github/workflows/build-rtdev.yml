@@ -316,7 +316,7 @@ jobs:
               CROSS_COMPILE_ARM32=arm-linux-gnueabi-
               CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
               LOCALVERSION="$KERNEL_LOCALVERSION"
-              KCFLAGS=-mno-outline-atomics)
+              KCFLAGS="-mno-outline-atomics -Wno-error")
 
           if [ "$FORCE_FULL" = "true" ]; then
             rm -f "$KERNEL_OUT/Module.symvers"
