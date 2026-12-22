@@ -1,0 +1,505 @@
+name: Build RT-Dev 4.19.325-Darknight (Neutron Clang 24)
+
+# Builds rtdev_mod/rtdev_4.19.325/qspd_core.ko against the REAL Darknight
+# 4.19.325 kernel tree with the exact Neutron Clang 24 / LLD 24 toolchain
+# (LLVM commit f42c87ba2c70219b1f4ad1f031a5b6a1ea6603fb, release 06092026),
+# so struct module layout, vermagic and MODVERSIONS CRCs match the device.
+#
+# Does NOT touch .github/workflows/build-rt-ko.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Darknight 4.19.325 kernel git URL (empty = DEFAULT_KERNEL_REPO below)"
+        required: false
+        default: ""
+      kernel_branch:
+        description: "Kernel branch (empty = DEFAULT_KERNEL_BRANCH below)"
+        required: false
+        default: ""
+      kernel_defconfig:
+        description: "Defconfig name in arch/arm64/configs, repo-relative path, or URL to a .config (empty = auto: rtdev_mod/rtdev_4.19.325/darknight.config)"
+        required: false
+        default: ""
+      module_symvers_url:
+        description: "Optional URL to a real Module.symvers (fast path: modules_prepare only, skips full kernel build)"
+        required: false
+        default: ""
+      trim_debug:
+        description: "Disable CONFIG_DEBUG_INFO for the CI kernel build (faster, smaller cache; does not change ABI or vermagic)"
+        type: boolean
+        required: false
+        default: true
+      force_full_build:
+        description: "Ignore cached/provided Module.symvers and rebuild the kernel"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rtdev-darknight-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # ────────────────────────────────────────────────────────────────────────
+  #  Paste your Darknight 4.19.325 kernel repo + branch here ONCE
+  #  (or pass kernel_repo / kernel_branch when dispatching the workflow).
+  # ────────────────────────────────────────────────────────────────────────
+  DEFAULT_KERNEL_REPO: ""
+  DEFAULT_KERNEL_BRANCH: "main"
+  # Optional defaults: defconfig name / repo path / URL, and Module.symvers URL.
+  DEFAULT_KERNEL_DEFCONFIG: ""
+  DEFAULT_MODULE_SYMVERS_URL: ""
+
+  # Exact toolchain that built the device kernel:
+  #   Neutron clang version 24.0.0git (llvm-project f42c87ba2c70219b1f4ad1f031a5b6a1ea6603fb)
+  #   Neutron LLD 24.0.0 — clang-build-catalogue release tag 06092026
+  NEUTRON_TAG: "06092026"
+  NEUTRON_LLVM_COMMIT: "f42c87ba2c70219b1f4ad1f031a5b6a1ea6603fb"
+  CLANG_URL: "https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/06092026/neutron-clang-06092026.tar.zst"
+  CLANG_SHA256: "531083928c8e37f6b31e324dbfd0b5a8323f989b1c57ff2c1368b889b5b1bd30"
+
+  ARCH: arm64
+  KERNEL_LOCALVERSION: "-Darknight"
+  KBUILD_BUILD_USER: max-araf
+  KBUILD_BUILD_HOST: DarknightCI
+
+jobs:
+  build:
+    name: RT-Dev 4.19.325-Darknight / Neutron Clang 24
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    env:
+      KERNEL_SRC: ${{ github.workspace }}/kernel
+      KERNEL_OUT: ${{ github.workspace }}/out
+      MOD_DIR: ${{ github.workspace }}/rtdev_mod/rtdev_4.19.325
+      TC_DIR: ${{ github.workspace }}/neutron-clang
+      DIAG_DIR: ${{ github.workspace }}/diag
+    steps:
+      - name: Checkout (module + loader)
+        uses: actions/checkout@v4
+
+      - name: Resolve inputs
+        id: cfg
+        env:
+          IN_KERNEL_REPO: ${{ inputs.kernel_repo }}
+          IN_KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+          IN_KERNEL_DEFCONFIG: ${{ inputs.kernel_defconfig }}
+          IN_SYMVERS_URL: ${{ inputs.module_symvers_url }}
+          IN_TRIM_DEBUG: ${{ inputs.trim_debug }}
+          IN_FORCE_FULL: ${{ inputs.force_full_build }}
+        run: |
+          set -euo pipefail
+          KREPO="${IN_KERNEL_REPO:-$DEFAULT_KERNEL_REPO}"
+          KBRANCH="${IN_KERNEL_BRANCH:-$DEFAULT_KERNEL_BRANCH}"
+          KDEFCONFIG="${IN_KERNEL_DEFCONFIG:-$DEFAULT_KERNEL_DEFCONFIG}"
+          SYMVERS_URL="${IN_SYMVERS_URL:-$DEFAULT_MODULE_SYMVERS_URL}"
+          TRIM_DEBUG="${IN_TRIM_DEBUG:-true}"
+          FORCE_FULL="${IN_FORCE_FULL:-false}"
+          if [ -z "$KREPO" ]; then
+            echo "::error title=kernel_repo missing::Set DEFAULT_KERNEL_REPO in build-rtdev.yml env, or pass kernel_repo when dispatching."
+            exit 1
+          fi
+          {
+            echo "kernel_repo=$KREPO"
+            echo "kernel_branch=$KBRANCH"
+            echo "kernel_defconfig=$KDEFCONFIG"
+            echo "symvers_url=$SYMVERS_URL"
+            echo "trim_debug=$TRIM_DEBUG"
+            echo "force_full=$FORCE_FULL"
+          } >> "$GITHUB_OUTPUT"
+          echo "kernel_repo=$KREPO"
+          echo "kernel_branch=$KBRANCH"
+          echo "kernel_defconfig=${KDEFCONFIG:-<auto darknight.config>}"
+          echo "module_symvers_url=${SYMVERS_URL:-<none>}"
+          echo "trim_debug=$TRIM_DEBUG force_full_build=$FORCE_FULL"
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /usr/share/swift /usr/local/share/boost \
+            "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" 2>/dev/null || true
+          df -h /
+
+      - name: Install host build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            bc bison build-essential ca-certificates ccache cpio curl \
+            device-tree-compiler dwarves file flex gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi git kmod libelf-dev libncurses-dev \
+            libssl-dev lz4 python3 python-is-python3 tar unzip wget \
+            xz-utils zip zstd
+
+      - name: Cache Neutron Clang 24 toolchain
+        id: tc_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            neutron-clang
+            ~/.neutron-tc/glibc
+          key: neutron-clang-${{ env.NEUTRON_TAG }}-glibc-patched-v1
+
+      - name: Install Neutron Clang 24 + LLD 24
+        if: steps.tc_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf "$TC_DIR"; mkdir -p "$TC_DIR"; cd "$TC_DIR"
+          ok=0
+          if [ -n "${CLANG_URL:-}" ]; then
+            if curl -fSL --retry 3 --retry-delay 5 "$CLANG_URL" -o neutron.tar.zst; then
+              echo "${CLANG_SHA256}  neutron.tar.zst" | sha256sum -c -
+              tar -I zstd -xf neutron.tar.zst
+              rm -f neutron.tar.zst
+              ok=1
+            else
+              echo "::warning title=CLANG_URL download failed::Falling back to antman -S=${NEUTRON_TAG}"
+            fi
+          fi
+          if [ "$ok" != 1 ]; then
+            curl -fsSL https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman -o antman
+            chmod +x antman
+            ./antman --noconfirm --noaxel --noprogress -S="$NEUTRON_TAG"
+            rm -f antman
+          fi
+
+      - name: Patch toolchain for runner glibc (if needed) and verify version
+        run: |
+          set -euo pipefail
+          mkdir -p "$DIAG_DIR"
+          if ! "$TC_DIR/bin/clang" --version >/dev/null 2>&1; then
+            echo "Host glibc too old for Neutron ${NEUTRON_TAG} (needs 2.43) - applying antman glibc patch"
+            cd "$TC_DIR"
+            curl -fsSL https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman -o antman
+            chmod +x antman
+            ./antman --noconfirm --patch=glibc
+            rm -f antman
+          fi
+          "$TC_DIR/bin/clang" --version | tee "$DIAG_DIR/clang-version.txt"
+          "$TC_DIR/bin/ld.lld" --version | tee -a "$DIAG_DIR/clang-version.txt"
+          grep -q '24\.0\.0git' "$DIAG_DIR/clang-version.txt" || {
+            echo "::error::clang is not 24.0.0git"; exit 1; }
+          grep -q 'LLD 24\.0\.0' "$DIAG_DIR/clang-version.txt" || {
+            echo "::error::ld.lld is not 24.0.0"; exit 1; }
+          if ! grep -q "$NEUTRON_LLVM_COMMIT" "$DIAG_DIR/clang-version.txt"; then
+            echo "::warning title=LLVM commit not printed by --version::Expected $NEUTRON_LLVM_COMMIT (tarball ${NEUTRON_TAG} is sha256-verified)"
+          fi
+          echo "$TC_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Clone Darknight 4.19.325 kernel tree
+        env:
+          KREPO: ${{ steps.cfg.outputs.kernel_repo }}
+          KBRANCH: ${{ steps.cfg.outputs.kernel_branch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$DIAG_DIR"
+          git clone --depth 1 --single-branch -b "$KBRANCH" "$KREPO" "$KERNEL_SRC"
+          cd "$KERNEL_SRC"
+          git log -n 3 --oneline | tee "$DIAG_DIR/kernel-commits.txt"
+          KVER=$(awk -F' = ' '/^VERSION =/{v=$2} /^PATCHLEVEL =/{p=$2} /^SUBLEVEL =/{s=$2} END{print v"."p"."s}' Makefile)
+          EXTRA=$(awk -F' = ' '/^EXTRAVERSION =/{print $2}' Makefile)
+          echo "kernel version: $KVER (EXTRAVERSION='${EXTRA:-}')"
+          if [ "$KVER" != "4.19.325" ]; then
+            echo "::error::kernel repo is $KVER, expected 4.19.325 (Darknight)"
+            exit 1
+          fi
+          if [ -n "${EXTRA:-}" ]; then
+            echo "::warning title=EXTRAVERSION set::Makefile EXTRAVERSION='$EXTRA' - kernel.release may not be exactly 4.19.325-Darknight"
+          fi
+
+      - name: Prepare kernel config (exact device config, LOCALVERSION=-Darknight)
+        id: kconfig
+        env:
+          IN_DEFCONFIG: ${{ steps.cfg.outputs.kernel_defconfig }}
+          TRIM_DEBUG: ${{ steps.cfg.outputs.trim_debug }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$KERNEL_OUT" "$DIAG_DIR"
+          MODE=""; SRC=""
+          CFG_IN="${IN_DEFCONFIG:-}"
+          if [ -n "$CFG_IN" ]; then
+            case "$CFG_IN" in
+              http://*|https://*)
+                curl -fsSL "$CFG_IN" -o "$KERNEL_OUT/.config"; MODE="file"; SRC="$CFG_IN" ;;
+              *)
+                if [ -f "$KERNEL_SRC/arch/arm64/configs/${CFG_IN}_defconfig" ]; then
+                  MODE="defconfig"; SRC="arch/arm64/configs/${CFG_IN}_defconfig"
+                elif [ -f "$KERNEL_SRC/arch/arm64/configs/$CFG_IN" ]; then
+                  case "$CFG_IN" in
+                    *_defconfig) MODE="defconfig"; SRC="arch/arm64/configs/$CFG_IN" ;;
+                    *) cp "$KERNEL_SRC/arch/arm64/configs/$CFG_IN" "$KERNEL_OUT/.config"; MODE="file"; SRC="$KERNEL_SRC/arch/arm64/configs/$CFG_IN" ;;
+                  esac
+                elif [ -f "$GITHUB_WORKSPACE/$CFG_IN" ]; then
+                  cp "$GITHUB_WORKSPACE/$CFG_IN" "$KERNEL_OUT/.config"; MODE="file"; SRC="$GITHUB_WORKSPACE/$CFG_IN"
+                else
+                  echo "::error::kernel_defconfig '$CFG_IN' not found (defconfig name, repo path or URL)"
+                  exit 1
+                fi ;;
+            esac
+          else
+            for cand in "$MOD_DIR/darknight.config" "$GITHUB_WORKSPACE/darknight.config" "$GITHUB_WORKSPACE/configs/darknight.config"; do
+              if [ -f "$cand" ]; then
+                cp "$cand" "$KERNEL_OUT/.config"; MODE="file"; SRC="$cand"; break
+              fi
+            done
+            if [ -z "$MODE" ]; then
+              echo "::error title=no defconfig::No darknight.config in repo and no kernel_defconfig given. Commit darknight.config to rtdev_mod/rtdev_4.19.325/darknight.config or pass kernel_defconfig."
+              echo "Available defconfigs:"
+              ls "$KERNEL_SRC/arch/arm64/configs" | head -40
+              exit 1
+            fi
+          fi
+
+          MK=(make -C "$KERNEL_SRC" O="$KERNEL_OUT" ARCH=arm64
+              CC=clang LD=ld.lld LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++
+              CROSS_COMPILE=aarch64-linux-gnu-
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+              CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+              LOCALVERSION="$KERNEL_LOCALVERSION"
+              KCFLAGS=-mno-outline-atomics)
+
+          if [ "$MODE" = "defconfig" ]; then
+            "${MK[@]}" "$(basename "$SRC")"
+          fi
+
+          # The device config already carries CONFIG_LOCALVERSION="-Darknight";
+          # clear it so the LOCALVERSION env var supplies it exactly once
+          # (otherwise the release becomes 4.19.325-Darknight-Darknight).
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=""/' "$KERNEL_OUT/.config"
+          if [ "$TRIM_DEBUG" = "true" ]; then
+            bash "$KERNEL_SRC/scripts/config" --file "$KERNEL_OUT/.config" --disable DEBUG_INFO
+          fi
+          "${MK[@]}" olddefconfig
+
+          grep -q '^CONFIG_MODVERSIONS=y' "$KERNEL_OUT/.config" || {
+            echo "::error::selected config has CONFIG_MODVERSIONS!=y - use the device darknight.config"
+            exit 1; }
+          LVAL=$(sed -n 's/^CONFIG_LOCALVERSION=//p' "$KERNEL_OUT/.config" | head -1)
+          if [ -n "$LVAL" ] && [ "$LVAL" != '""' ]; then
+            echo "::error::CONFIG_LOCALVERSION is '$LVAL' (not empty) - vermagic would be wrong"
+            exit 1
+          fi
+          if ! grep -q '^CONFIG_TRACEPOINTS=y' "$KERNEL_OUT/.config"; then
+            echo "::warning title=config differs from device::CONFIG_TRACEPOINTS is not y - struct module layout may differ from the device kernel"
+          fi
+
+          HASH=$(sha256sum "$KERNEL_OUT/.config" | awk '{print $1}')
+          echo "config_hash=$HASH" >> "$GITHUB_OUTPUT"
+          echo "kernel_config_sha256=$HASH"
+
+      - name: Cache kernel out/ tree (headers + Module.symvers)
+        id: out_cache
+        if: steps.cfg.outputs.force_full != 'true'
+        uses: actions/cache@v4
+        with:
+          path: out
+          key: kbuild-4.19.325-darknight-${{ steps.kconfig.outputs.config_hash }}-${{ env.NEUTRON_TAG }}-v1
+          restore-keys: |
+            kbuild-4.19.325-darknight-${{ steps.kconfig.outputs.config_hash }}-
+
+      - name: Build kernel headers and real Module.symvers
+        env:
+          SYMVERS_URL: ${{ steps.cfg.outputs.symvers_url }}
+          FORCE_FULL: ${{ steps.cfg.outputs.force_full }}
+        run: |
+          set -euo pipefail
+          MK=(make -C "$KERNEL_SRC" O="$KERNEL_OUT" ARCH=arm64
+              CC=clang LD=ld.lld LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++
+              CROSS_COMPILE=aarch64-linux-gnu-
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+              CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+              LOCALVERSION="$KERNEL_LOCALVERSION"
+              KCFLAGS=-mno-outline-atomics)
+
+          if [ "$FORCE_FULL" = "true" ]; then
+            rm -f "$KERNEL_OUT/Module.symvers"
+          fi
+
+          # Repo-local cached kernel symvers (use a distinct name: an
+          # out-of-tree module build overwrites ./Module.symvers in MOD_DIR).
+          if [ -z "$SYMVERS_URL" ] && [ ! -s "$KERNEL_OUT/Module.symvers" ] && [ -s "$MOD_DIR/kernel.Module.symvers" ]; then
+            echo "Using repo-local rtdev_mod/rtdev_4.19.325/kernel.Module.symvers"
+            cp -f "$MOD_DIR/kernel.Module.symvers" "$KERNEL_OUT/Module.symvers"
+          fi
+
+          if [ -n "$SYMVERS_URL" ]; then
+            echo "Downloading Module.symvers from $SYMVERS_URL"
+            curl -fsSL "$SYMVERS_URL" -o "$KERNEL_OUT/Module.symvers"
+          fi
+
+          if [ -s "$KERNEL_OUT/Module.symvers" ]; then
+            grep -q 'module_layout' "$KERNEL_OUT/Module.symvers" || {
+              echo "::error::provided Module.symvers has no module_layout entry"; exit 1; }
+            echo "Fast path: Module.symvers present -> modules_prepare only"
+            "${MK[@]}" modules_prepare 2>&1 | tee "$DIAG_DIR/kernel-prepare.log"
+          else
+            echo "No Module.symvers -> full kernel build (make modules) to generate real CRCs"
+            "${MK[@]}" -j"$(nproc)" modules 2>&1 | tee "$DIAG_DIR/kernel-build.log"
+          fi
+
+          [ -s "$KERNEL_OUT/Module.symvers" ] || {
+            echo "::error::kernel build produced no Module.symvers"; exit 1; }
+          REL=$(cat "$KERNEL_OUT/include/config/kernel.release")
+          echo "kernel.release=$REL"
+          [ "$REL" = "4.19.325-Darknight" ] || {
+            echo "::error::kernel.release is '$REL', expected '4.19.325-Darknight'"; exit 1; }
+          grep -q 'module_layout' "$KERNEL_OUT/Module.symvers" || {
+            echo "::error::Module.symvers has no module_layout"; exit 1; }
+          echo "Module.symvers entries: $(wc -l < "$KERNEL_OUT/Module.symvers")"
+          if [ -f "$KERNEL_OUT/include/generated/compile.h" ]; then
+            grep -o 'Neutron clang version[^"]*' "$KERNEL_OUT/include/generated/compile.h" | head -1 || true
+          fi
+          cp -f "$KERNEL_OUT/Module.symvers" "$DIAG_DIR/kernel.Module.symvers"
+
+      - name: Build qspd_core.ko out-of-tree against the Darknight tree
+        run: |
+          set -euo pipefail
+          MK=(make -C "$KERNEL_SRC" O="$KERNEL_OUT" M="$MOD_DIR" ARCH=arm64
+              CC=clang LD=ld.lld LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++
+              CROSS_COMPILE=aarch64-linux-gnu-
+              LOCALVERSION="$KERNEL_LOCALVERSION"
+              KCFLAGS=-mno-outline-atomics)
+          "${MK[@]}" clean >/dev/null 2>&1 || true
+          rm -f "$MOD_DIR/qspd_core.ko"
+          "${MK[@]}" modules 2>&1 | tee "$DIAG_DIR/module-build.log"
+          if grep -qE 'Symbol version dump .* is missing|has no CRC!|no symbol version|undefined!' "$DIAG_DIR/module-build.log"; then
+            echo "::error::modpost reported missing/empty symbol versions (see diag/module-build.log)"
+            grep -nE 'Symbol version dump .* is missing|has no CRC!|no symbol version|undefined!' "$DIAG_DIR/module-build.log" | head -30
+            exit 1
+          fi
+          [ -s "$MOD_DIR/qspd_core.ko" ] || {
+            echo "::error::qspd_core.ko was not produced"; exit 1; }
+          ls -l "$MOD_DIR/qspd_core.ko"
+
+      - name: Strip debug info and verify vermagic / module_layout CRC / undefined symbols
+        run: |
+          set -euo pipefail
+          KO="$MOD_DIR/qspd_core.ko"
+          "$TC_DIR/bin/llvm-strip" --strip-debug "$KO"
+          python3 - "$KO" "$KERNEL_OUT/Module.symvers" "$DIAG_DIR/verify.txt" <<'PY'
+          import sys, struct, subprocess, re, pathlib
+
+          ko, symvers_path, out_path = sys.argv[1:4]
+          lines, bad = [], []
+
+          def run(*cmd):
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+          mi = run("modinfo", ko).stdout
+          lines.append("=== modinfo ===\n" + mi.strip())
+          vermagic = run("modinfo", "-F", "vermagic", ko).stdout.strip()
+          modname = run("modinfo", "-F", "name", ko).stdout.strip()
+          expected = "4.19.325-Darknight SMP preempt mod_unload modversions aarch64"
+          lines.append(f"name={modname!r} vermagic={vermagic!r}\nexpected={expected!r}")
+          if vermagic != expected:
+              bad.append(f"vermagic mismatch: {vermagic!r} != {expected!r}")
+          if modname != "qspd_core":
+              bad.append(f"module name is {modname!r}, expected 'qspd_core'")
+
+          sym = {}
+          for ln in pathlib.Path(symvers_path).read_text(errors="replace").splitlines():
+              p = ln.split("\t")
+              if len(p) >= 3:
+                  sym[p[1]] = p[0].strip().lower()
+          ml = sym.get("module_layout")
+          lines.append(f"kernel Module.symvers entries={len(sym)} module_layout={ml}")
+          if not ml or ml in ("0x0", "0x00000000", "0x0000000000000000"):
+              bad.append("Module.symvers module_layout CRC missing or zero")
+
+          nm = run("llvm-nm", "--undefined-only", ko).stdout
+          undef = sorted({ln.split()[-1] for ln in nm.splitlines() if ln.strip()})
+          if not undef:
+              bad.append("no undefined symbols parsed from llvm-nm (symtab stripped?)")
+          lines.append(f"undefined symbols ({len(undef)}): " + ", ".join(undef))
+          if "kallsyms_lookup_name" in undef:
+              bad.append("kallsyms_lookup_name is still referenced")
+          missing = [u for u in undef if u not in sym]
+          lines.append(f"undefined not in Module.symvers ({len(missing)}): " + ", ".join(missing))
+
+          tmp = ko + ".versions.tmp"
+          copy = ko + ".copy.tmp"
+          r = run("llvm-objcopy", "--dump-section", f"__versions={tmp}", ko, copy)
+          if r.returncode != 0:
+              bad.append("could not dump __versions: " + r.stderr.strip())
+          else:
+              data = pathlib.Path(tmp).read_bytes()
+              for f in (tmp, copy):
+                  try:
+                      pathlib.Path(f).unlink()
+                  except OSError:
+                      pass
+              rec = 8 + 56  # struct modversion_info: u64 crc + char name[MODULE_NAME_LEN=56]
+              if len(data) == 0 or len(data) % rec != 0:
+                  bad.append(f"__versions size {len(data)} invalid (expected N*{rec})")
+              vers = {}
+              for i in range(0, len(data) - rec + 1, rec):
+                  crc, name = struct.unpack_from("<Q56s", data, i)
+                  vers[name.split(b"\0", 1)[0].decode(errors="replace")] = crc
+              lines.append(f"__versions entries={len(vers)}")
+              if "module_layout" not in vers:
+                  bad.append("module __versions has no module_layout entry")
+              else:
+                  mll = f"0x{vers['module_layout']:08x}"
+                  lines.append(f"module module_layout CRC={mll} kernel={ml}")
+                  if ml and mll != ml:
+                      bad.append(f"module_layout CRC mismatch: module={mll} kernel={ml}")
+              nov = [u for u in undef if u not in vers]
+              lines.append(f"undefined without __versions entry ({len(nov)}): " + ", ".join(nov))
+              for u in undef:
+                  if u in sym and u in vers and f"0x{vers[u]:08x}" != sym[u]:
+                      bad.append(f"CRC mismatch for {u}: module=0x{vers[u]:08x} kernel={sym[u]}")
+
+          lines.append("RESULT: " + ("FAIL: " + "; ".join(bad) if bad else "OK"))
+          pathlib.Path(out_path).write_text("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          sys.exit(1 if bad else 0)
+          PY
+
+      - name: Package darknight_rtdev_4.19.325.sh
+        run: |
+          set -euo pipefail
+          cd "$MOD_DIR"
+          sh ./make_loader.sh ./qspd_core.ko
+          SCRIPT=darknight_rtdev_4.19.325.sh
+          grep -q 'Rt Drivers loaded successfully,TG @max_araf_2010' "$SCRIPT"
+          grep -q 'while \[ \$n -lt 14 \]' "$SCRIPT"
+          grep -q 'active node:' "$SCRIPT"
+          LINE=$(awk -v m="__PAYLOAD_BELOW__" '$0 == m { print NR + 1; exit }' "$SCRIPT")
+          tail -n +"$LINE" "$SCRIPT" | base64 -d > /tmp/payload-check.ko
+          cmp /tmp/payload-check.ko ./qspd_core.ko
+          chmod +x "$SCRIPT"
+          ls -l "$SCRIPT" ./qspd_core.ko ./stealth_check_rtdev.sh
+          sha256sum "$SCRIPT" ./qspd_core.ko
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtdev-darknight-4.19.325-clang24
+          path: |
+            rtdev_mod/rtdev_4.19.325/darknight_rtdev_4.19.325.sh
+            rtdev_mod/rtdev_4.19.325/qspd_core.ko
+            rtdev_mod/rtdev_4.19.325/stealth_check_rtdev.sh
+            diag/kernel.Module.symvers
+            diag/module-build.log
+            diag/verify.txt
+            diag/clang-version.txt
+          if-no-files-found: error
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### RT-Dev 4.19.325-Darknight build"
+            echo ""
+            echo "- kernel.release: \`$(cat "$KERNEL_OUT/include/config/kernel.release" 2>/dev/null || echo n/a)\`"
+            echo "- vermagic: \`$(modinfo -F vermagic "$MOD_DIR/qspd_core.ko" 2>/dev/null || echo n/a)\`"
+            echo "- clang: \`$(grep -m1 clang "$DIAG_DIR/clang-version.txt" 2>/dev/null || echo n/a)\`"
+            echo "- qspd_core.ko sha256: \`$(sha256sum "$MOD_DIR/qspd_core.ko" 2>/dev/null | awk '{print $1}')\`"
+            echo "- loader sha256: \`$(sha256sum "$MOD_DIR/darknight_rtdev_4.19.325.sh" 2>/dev/null | awk '{print $1}')\`"
+          } >> "$GITHUB_STEP_SUMMARY"
