@@ -81,7 +81,8 @@ jobs:
       DIAG_DIR: ${{ github.workspace }}/diag
     steps:
       - name: Checkout (module + loader)
-        uses: actions/checkout@v4
+        run: git clone --depth=1 --branch "${GITHUB_REF_NAME:-main}" "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+
 
       - name: Resolve inputs
         id: cfg
