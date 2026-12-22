@@ -166,7 +166,7 @@ jobs:
           if [ "$ok" != 1 ]; then
             curl -fsSL https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman -o antman
             chmod +x antman
-            ./antman --noconfirm --noaxel --noprogress -S="$NEUTRON_TAG"
+            ./antman  --noaxel --noprogress -S="$NEUTRON_TAG"
             rm -f antman
           fi
 
@@ -179,7 +179,7 @@ jobs:
             cd "$TC_DIR"
             curl -fsSL https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman -o antman
             chmod +x antman
-            ./antman --noconfirm --patch=glibc
+            ./antman --patch=glibc
             rm -f antman
           fi
           "$TC_DIR/bin/clang" --version | tee "$DIAG_DIR/clang-version.txt"
