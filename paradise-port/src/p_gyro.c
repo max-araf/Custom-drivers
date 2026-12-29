@@ -15,9 +15,10 @@
 
 #include "p_drv.h"
 
-#define P_GYRO_TICK_NS(5ull * 1000 * 1000)
-#define P_GYRO_FP_SCALE1000000LL
-#define P_GYRO_FP_CLAMP1000000000000LL
+
+#define P_GYRO_TICK_NS (5ull * 1000 * 1000)
+#define P_GYRO_FP_SCALE 1000000LL
+#define P_GYRO_FP_CLAMP 1000000000000LL
 
 static struct input_dev *p_gyro_in_dev;
 static struct kprobe p_gyro_kp;
