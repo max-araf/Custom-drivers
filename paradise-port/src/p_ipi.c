@@ -73,10 +73,10 @@ static void p_ipi_smp_fn(void *info)
 			c->fp.gp = c->regs;
 			for (i = 0; i < 32; i++)
 				memcpy(c->fp.q[i],
-				       (u8 *)&cur->thread.fpsimd_state.vregs[i],
+				       (u8 *)&cur->thread.uw.fpsimd_state.vregs[i],
 				       16);
-			c->fp.fpsr = cur->thread.fpsimd_state.fpsr;
-			c->fp.fpcr = cur->thread.fpsimd_state.fpcr;
+			c->fp.fpsr = cur->thread.uw.fpsimd_state.fpsr;
+			c->fp.fpcr = cur->thread.uw.fpsimd_state.fpcr;
 			c->fp.timestamp_ns = ktime_to_ns(ktime_get());
 			c->fp.valid = 1;
 			c->fp.fp_source = P_IPI_FP_SOURCE_MEMORY;
@@ -102,7 +102,7 @@ static void p_ipi_smp_fn(void *info)
 			c->ok = false;
 			break;
 		}
-		memcpy((u8 *)&cur->thread.fpsimd_state.vregs[c->arg0],
+		memcpy((u8 *)&cur->thread.uw.fpsimd_state.vregs[c->arg0],
 		       c->qval, 16);
 		c->ok = true;
 		break;

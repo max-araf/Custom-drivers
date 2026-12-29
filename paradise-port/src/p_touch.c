@@ -55,7 +55,7 @@ static struct input_dev *p_touch_find_dev(const char *name_hint,
 	struct device *dev;
 	struct input_dev *found = NULL;
 
-	class_dev_iter_init(&iter, input_class, NULL, NULL);
+	class_dev_iter_init(&iter, &input_class, NULL, NULL);
 	while ((dev = class_dev_iter_next(&iter))) {
 		struct input_dev *idev = to_input_dev(dev);
 

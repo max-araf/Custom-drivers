@@ -21,6 +21,12 @@ on:
         required: false
         default: true
 
+  push:
+    branches: [ main ]
+    paths:
+      - 'paradise-port/src/**'
+      - '.github/workflows/build-paradise.yml'
+
 permissions:
   contents: read
 
@@ -31,8 +37,8 @@ concurrency:
 env:
   # চাইলে এখানে তোমার Darknight 4.19.325 kernel repo URL একবার বসিয়ে রাখতে পারো,
   # অথবা Run workflow চাপার সময় kernel_repo বক্সে দিও।
-  DEFAULT_KERNEL_REPO: ""
-  DEFAULT_KERNEL_BRANCH: "main"
+  DEFAULT_KERNEL_REPO: "https://github.com/Samsung-Galaxy-A13-A135F-Development/android_kernel_samsung_exynos850"
+  DEFAULT_KERNEL_BRANCH: "lineage-24.0"
   DEFAULT_KERNEL_DEFCONFIG: ""
 
   # Exact Neutron Clang 24 / LLD 24 toolchain (matches build-rtdev.yml cache)

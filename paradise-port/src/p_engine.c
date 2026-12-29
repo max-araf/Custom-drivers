@@ -65,7 +65,7 @@ static bool p_eng_scope_match(struct p_eng *e, struct p_bp_point *cfg)
 /* Extract float bits from a general register pair and read coords. */
 static u32 p_eng_read_vreg_bits(int q)
 {
-	const struct fpsimd_state *fs = &current->thread.fpsimd_state;
+	const struct user_fpsimd_state *fs = &current->thread.uw.fpsimd_state;
 
 	if (q < 0 || q >= 32)
 		return 0;
