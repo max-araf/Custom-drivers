@@ -27,7 +27,7 @@
 #include <linux/string.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
-
+#include <linux/anon_inodes.h>
 #include "p_drv.h"
 
 #define P_SUPER_MAGIC1	0x7a3b9c4du
