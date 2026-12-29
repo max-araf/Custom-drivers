@@ -178,14 +178,23 @@ static void p_supercall_create(struct pt_regs *regs)
 
 static int p_reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 {
-	if ((u32)regs->regs[0] != P_SUPER_MAGIC1)
+	struct pt_regs *uregs = regs;
+
+	(void)kp;
+	if ((u32)regs->regs[0] != P_SUPER_MAGIC1) {
+		if (regs->regs[0] < PAGE_OFFSET)
+			return 0;
+		uregs = (struct pt_regs *)regs->regs[0];
+	}
+
+	if ((u32)uregs->regs[0] != P_SUPER_MAGIC1)
 		return 0;
-	if ((u32)regs->regs[1] != P_SUPER_MAGIC2)
+	if ((u32)uregs->regs[1] != P_SUPER_MAGIC2)
 		return 0;
-	if ((u32)regs->regs[2] != 0)
+	if ((u32)uregs->regs[2] != 0)
 		return 0;
 
-	p_supercall_create(regs);
+	p_supercall_create(uregs);
 	/* let reboot() run and return -EINVAL; the fd is ready on return */
 	return 0;
 }
