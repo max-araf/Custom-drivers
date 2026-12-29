@@ -1,0 +1,9 @@
+make: Entering directory '/home/runner/work/Custom-drivers/Custom-drivers/kernel'
+make[1]: Entering directory '/home/runner/work/Custom-drivers/Custom-drivers/out'
+  CC [M]  /home/runner/work/Custom-drivers/Custom-drivers/rtdev_mod/rtdev_4.19.325/qspd_core.o
+  Building modules, stage 2.
+  MODPOST 1 modules
+  CC      /home/runner/work/Custom-drivers/Custom-drivers/rtdev_mod/rtdev_4.19.325/qspd_core.mod.o
+  LD [M]  /home/runner/work/Custom-drivers/Custom-drivers/rtdev_mod/rtdev_4.19.325/qspd_core.ko
+make[1]: Leaving directory '/home/runner/work/Custom-drivers/Custom-drivers/out'
+make: Leaving directory '/home/runner/work/Custom-drivers/Custom-drivers/kernel'

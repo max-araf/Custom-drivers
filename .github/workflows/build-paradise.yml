@@ -1,0 +1,127 @@
+name: Build paradise.ko (4.19.325-Darknight, Non-GKI)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'rtdev_mod/paradise_4.19.325/**'
+      - '.github/workflows/build-paradise.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Inspect repo layout
+        run: |
+          echo "PWD=$PWD"
+          ls -la
+          echo "--- kernel ---"; ls -la kernel 2>/dev/null | head -30 || true
+          echo "--- out ---";    ls -la out 2>/dev/null | head -30 || true
+          echo "--- neutron-clang ---"; ls -la neutron-clang 2>/dev/null | head -10 || true
+          echo "--- rtdev_mod ---"; ls -la rtdev_mod 2>/dev/null | head -30 || true
+
+      - name: Resolve Clang 24 (Neutron) toolchain
+        id: tc
+        run: |
+          set -e
+          BINDIR=""
+          for d in "$PWD/neutron-clang/bin" "$HOME/neutron-clang/bin" "$PWD/toolchain/neutron-clang/bin"; do
+            if [ -x "$d/clang" ]; then BINDIR="$d"; break; fi
+          done
+          if [ -z "$BINDIR" ]; then
+            echo "No prebuilt neutron-clang found, trying repo helpers..."
+            if [ -x .github/scripts/install-clang.sh ]; then bash .github/scripts/install-clang.sh || true; fi
+            for d in "$PWD/neutron-clang/bin" "$HOME/neutron-clang/bin"; do
+              if [ -x "$d/clang" ]; then BINDIR="$d"; break; fi
+            done
+          fi
+          if [ -z "$BINDIR" ]; then
+            echo "Falling back to system clang"
+            sudo apt-get update -qq && sudo apt-get install -y -qq clang lld llvm || true
+            BINDIR=$(dirname "$(command -v clang)")
+          fi
+          echo "bindir=$BINDIR" >> "$GITHUB_OUTPUT"
+          echo "clang=$BINDIR/clang" >> "$GITHUB_OUTPUT"
+          if [ -x "$BINDIR/ld.lld" ]; then echo "ld=$BINDIR/ld.lld" >> "$GITHUB_OUTPUT"; else echo "ld=lld" >> "$GITHUB_OUTPUT"; fi
+          if [ -x "$BINDIR/llvm-ar" ]; then echo "llvm=1" >> "$GITHUB_OUTPUT"; else echo "llvm=0" >> "$GITHUB_OUTPUT"; fi
+          "$BINDIR/clang" --version || true
+
+      - name: Prepare module directory under rtdev_mod
+        run: |
+          set -e
+          MODDIR="$PWD/rtdev_mod/paradise_4.19.325"
+          mkdir -p rtdev_mod
+          rm -rf "$MODDIR"
+          cp -a paradise-port/src "$MODDIR"
+          mkdir -p "$MODDIR/refs"
+          cp paradise-port/refs/Module.symvers "$MODDIR/refs/Module.symvers"
+          cp paradise-port/refs/clang-version.txt "$MODDIR/refs/clang-version.txt"
+          cp paradise-port/refs/verify.txt "$MODDIR/refs/verify.txt"
+          ls -la "$MODDIR"
+
+      - name: Prepare kernel build output (if needed)
+        run: |
+          set -e
+          KDIR="$PWD/kernel"
+          OUT="$PWD/out"
+          CLANG="${{ steps.tc.outputs.clang }}"
+          LD="${{ steps.tc.outputs.ld }}"
+          mkdir -p "$OUT"
+          # device-exact Module.symvers (CRCs must match the running kernel)
+          cp paradise-port/refs/Module.symvers "$OUT/Module.symvers"
+          if [ ! -f "$OUT/include/generated/autoconf.h" ]; then
+            echo "Prepared out/ not found - preparing headers only (no full kernel build)"
+            if [ -f "$KDIR/.config" ] && [ ! -f "$OUT/.config" ]; then cp "$KDIR/.config" "$OUT/.config"; fi
+            if [ ! -f "$OUT/.config" ] && [ -f "$KDIR/arch/arm64/configs/exynos850_defconfig" ]; then
+              make -C "$KDIR" O="$OUT" ARCH=arm64 exynos850_defconfig
+            fi
+            make -C "$KDIR" O="$OUT" ARCH=arm64 CC="$CLANG" LD="$LD" olddefconfig
+            make -C "$KDIR" O="$OUT" ARCH=arm64 CC="$CLANG" LD="$LD" prepare modules_prepare -j"$(nproc)"
+            # keep the device CRCs after prepare
+            cp paradise-port/refs/Module.symvers "$OUT/Module.symvers"
+          else
+            echo "Using existing prepared build output in out/"
+          fi
+
+      - name: Build paradise.ko
+        run: |
+          set -e
+          export PATH="${{ steps.tc.outputs.bindir }}:$PATH"
+          KDIR="$PWD/kernel"
+          OUT="$PWD/out"
+          MODDIR="$PWD/rtdev_mod/paradise_4.19.325"
+          CLANG="${{ steps.tc.outputs.clang }}"
+          LD="${{ steps.tc.outputs.ld }}"
+          make -C "$KDIR" O="$OUT" ARCH=arm64 \
+            CC="$CLANG" LD="$LD" AR="llvm-ar" NM="llvm-nm" \
+            OBJCOPY="llvm-objcopy" OBJDUMP="llvm-objdump" STRIP="llvm-strip" \
+            M="$MODDIR" modules -j"$(nproc)"
+          ls -la "$MODDIR/paradise.ko"
+          modinfo "$MODDIR/paradise.ko" || true
+
+      - name: Verify module (vermagic, symbols, CRCs, ABI)
+        run: |
+          set -e
+          export PATH="${{ steps.tc.outputs.bindir }}:$PATH"
+          python3 paradise-port/tools/verify_module.py \
+            "$PWD/rtdev_mod/paradise_4.19.325/paradise.ko" \
+            "$PWD/paradise-port/refs/Module.symvers" | tee verify-result.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: paradise-4.19.325
+          path: |
+            rtdev_mod/paradise_4.19.325/paradise.ko
+            verify-result.txt
+            rtdev_mod/paradise_4.19.325/*.c
+            rtdev_mod/paradise_4.19.325/*.h
+            rtdev_mod/paradise_4.19.325/Makefile
+            rtdev_mod/paradise_4.19.325/Kbuild

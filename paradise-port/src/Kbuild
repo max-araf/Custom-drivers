@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m := paradise.o
+paradise-y := p_main.o p_mem.o p_shadow.o p_hwbp.o p_engine.o p_ptebp.o \
+	      p_clonebp.o p_touch.o p_gyro.o p_ipi.o p_udp.o
+
+ccflags-y += -Wno-declaration-after-statement -Wno-unused-variable \
+	     -Wno-unused-function -Wno-pointer-sign

@@ -1,0 +1,17 @@
+=== modinfo ===
+filename:       /home/runner/work/Custom-drivers/Custom-drivers/rtdev_mod/rtdev_4.19.325/qspd_core.ko
+license:        GPL
+description:    cached address space service
+author:         bcl
+vermagic:       4.19.325-Darknight SMP preempt mod_unload modversions aarch64
+name:           qspd_core
+depends:
+name='qspd_core' vermagic='4.19.325-Darknight SMP preempt mod_unload modversions aarch64'
+expected='4.19.325-Darknight SMP preempt mod_unload modversions aarch64'
+kernel Module.symvers entries=10851 module_layout=0x6c7c5edd
+undefined symbols (55): __arch_copy_from_user, __arch_copy_to_user, __check_object_size, __class_create, __list_del_entry_valid, __put_task_struct, __rcu_read_lock, __rcu_read_unlock, __stack_chk_fail, __stack_chk_guard, alloc_chrdev_region, arm64_const_caps_ready, cancel_delayed_work_sync, cdev_add, cdev_del, cdev_init, class_destroy, cpu_hwcap_keys, cpu_hwcaps, d_path, delayed_work_timer_fn, device_create, device_destroy, down_read, find_vpid, get_pid_task, get_random_bytes, get_task_mm, init_timer_key, kern_path, kfree, kmalloc_caches, kmem_cache_alloc_trace, kobject_del, ktime_get_real_ts64, memset, memstart_addr, memzero_explicit, mmput, module_mutex, msleep, mutex_lock, mutex_unlock, no_llseek, path_put, pfn_valid, queue_delayed_work_on, refcount_dec_and_test_checked, refcount_inc_checked, snprintf, strcmp, strrchr, system_wq, unregister_chrdev_region, up_read
+undefined not in Module.symvers (0): 
+__versions entries=56
+module module_layout CRC=0x6c7c5edd kernel=0x6c7c5edd
+undefined without __versions entry (0): 
+RESULT: OK
