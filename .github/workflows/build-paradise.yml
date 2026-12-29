@@ -306,7 +306,7 @@ jobs:
               KCFLAGS=-mno-outline-atomics)
           "${MK[@]}" clean >/dev/null 2>&1 || true
           rm -f "$MOD_DIR/paradise.ko"
-          "${MK[@]}" modules 2>&1 | tee "$DIAG_DIR/module-build.log"
+          "${MK[@]}" -k modules 2>&1 | tee "$DIAG_DIR/module-build.log"
           if grep -qE 'Symbol version dump .* is missing|has no CRC!|no symbol version|undefined!' "$DIAG_DIR/module-build.log"; then
             echo "::error::modpost reported missing/empty symbol versions (see diag/module-build.log)"
             grep -nE 'Symbol version dump .* is missing|has no CRC!|no symbol version|undefined!' "$DIAG_DIR/module-build.log" | head -30
