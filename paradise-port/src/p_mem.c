@@ -371,7 +371,7 @@ long p_h_get_elf0(unsigned long arg)
 	if (!t)
 		return -ESRCH;
 	leader = t->group_leader;
-	req.value = leader ? leader->thread.tp_value : 0;
+	req.value = leader ? leader->thread.uw.tp_value : 0;
 	p_task_put(t);
 	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
 		return -EFAULT;
@@ -388,7 +388,7 @@ long p_h_get_tpidr(unsigned long arg)
 	t = p_task_get(req.tid);
 	if (!t)
 		return -ESRCH;
-	req.value = t->thread.tp_value;
+	req.value = t->thread.uw.tp_value;
 	p_task_put(t);
 	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
 		return -EFAULT;
