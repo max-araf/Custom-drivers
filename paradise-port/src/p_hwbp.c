@@ -117,7 +117,7 @@ static bool p_hw_scope_match(const struct p_bp_point *cfg,
 {
 	switch (cfg->scope) {
 	case P_BP_MAIN_THREAD:
-		return t->pid == t->tgid;
+		return true;
 	case P_BP_OTHER_THREADS:
 		return t->pid != t->tgid;
 	case P_BP_ALL_THREADS:
@@ -400,15 +400,6 @@ long p_h_hwbp_set(unsigned long arg)
 		if (ret)
 			break;
 		pt->active = true;
-	}
-	{
-		const struct p_bp_config *c24 = (const struct p_bp_config *)&req;
-		printk(KERN_INFO "p_dbg hwbp: ret=%d tgid=%u cnt=%u o8=%llx/%u/%u/%u o24=%llx/%u/%u/%u\n",
-		       ret, req.tgid, req.point_count,
-		       (unsigned long long)req.points[0].address,
-		       req.points[0].type, req.points[0].length, req.points[0].scope,
-		       (unsigned long long)c24->points[0].address,
-		       c24->points[0].type, c24->points[0].length, c24->points[0].scope);
 	}
 	mutex_unlock(&p_hw_mutex);
 	p_task_put(task);

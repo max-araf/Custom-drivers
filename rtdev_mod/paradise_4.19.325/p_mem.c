@@ -528,6 +528,10 @@ static void p_field_apply(struct p_bp_record *rec, struct pt_regs *regs,
 	else if (f >= P_BP_MFIELD_Q0 && f < P_BP_MASK_FIELDS)
 		memcpy(&fp->vregs[f - P_BP_MFIELD_Q0],
 		       &rec->q[f - P_BP_MFIELD_Q0], 16);
+	if (f >= P_BP_MFIELD_FPCR && f < P_BP_MASK_FIELDS) {
+		current->thread.fpsimd_cpu = NR_CPUS;
+		set_thread_flag(TIF_FOREIGN_FPSTATE);
+	}
 	/* orig_x0 / syscallno have no pt_regs storage on 4.19: writes ignored */
 }
 

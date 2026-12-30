@@ -42,7 +42,7 @@ static bool p_eng_scope_match(struct p_eng *e, struct p_bp_point *cfg)
 		p_task_put(t);
 		switch (cfg->scope) {
 		case P_BP_MAIN_THREAD:
-			return cur_pid == target;
+			return cur_tgid == target_tgid;
 		case P_BP_OTHER_THREADS:
 			return cur_tgid == target_tgid && cur_pid != target;
 		case P_BP_ALL_THREADS:
@@ -53,7 +53,7 @@ static bool p_eng_scope_match(struct p_eng *e, struct p_bp_point *cfg)
 
 	switch (cfg->scope) {
 	case P_BP_MAIN_THREAD:
-		return cur_pid == target;
+		return cur_tgid == target;
 	case P_BP_OTHER_THREADS:
 		return cur_tgid == target && cur_pid != target;
 	case P_BP_ALL_THREADS:
@@ -238,6 +238,8 @@ long p_eng_set(struct p_eng *e, unsigned long arg)
 		struct p_bp_point *pt = &pt_local;
 		struct perf_event_attr attr;
 
+		if (pt->type == P_BP_EXECUTE)
+			pt->length = 4;
 		if (!pt->address || (pt->address & 3) || pt->type != P_BP_EXECUTE ||
 		    pt->length != 4 || pt->scope > P_BP_ALL_THREADS) {
 			ret = -EINVAL;
