@@ -25,6 +25,9 @@
 #include "p_drv.h"
 #include "p_engine.h"
 
+extern void p_hw_resolve_step_syms(void);
+extern void p_hw_step_over(struct pt_regs *regs, bool is_exec);
+
 static bool p_eng_scope_match(struct p_eng *e, struct p_bp_point *cfg)
 {
 	/* For clonebp the scope is relative to the selected tid; for ptebp it
@@ -176,6 +179,7 @@ static void p_eng_handler(struct perf_event *bp, struct perf_sample_data *data,
 	}
 
 	spin_unlock_irqrestore(&pt->lock, flags);
+	p_hw_step_over(regs, true);
 }
 
 void p_eng_setup(struct p_eng *e, bool is_clone)
@@ -202,6 +206,7 @@ long p_eng_set(struct p_eng *e, unsigned long arg)
 	if (!task)
 		return -ESRCH;
 
+	p_hw_resolve_step_syms();
 	mutex_lock(&e->mtx);
 
 	for (i = 0; i < P_BP_MAX_POINTS; i++) {

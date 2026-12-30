@@ -61,6 +61,59 @@ static bool p_hw_kp_perf_exit_ok;
 /* ------------------------------------------------------------------ */
 /* breakpoint handler                                                  */
 /* ------------------------------------------------------------------ */
+
+#include <linux/kallsyms.h>
+#include <asm/debug-monitors.h>
+#include <asm/hw_breakpoint.h>
+
+typedef void (*p_toggle_bp_fn)(int reg, enum dbg_active_el el, int enable);
+typedef void (*p_user_ss_fn)(struct task_struct *task);
+
+static p_toggle_bp_fn p_toggle_bp_regs;
+static p_user_ss_fn p_user_enable_ss;
+static bool p_step_syms_done;
+
+void p_hw_resolve_step_syms(void);
+void p_hw_step_over(struct pt_regs *regs, bool is_exec);
+
+void p_hw_resolve_step_syms(void)
+{
+if (p_step_syms_done)
+return;
+p_toggle_bp_regs = (p_toggle_bp_fn)kallsyms_lookup_name("toggle_bp_registers");
+p_user_enable_ss = (p_user_ss_fn)kallsyms_lookup_name("user_enable_single_step");
+p_step_syms_done = true;
+}
+
+void p_hw_step_over(struct pt_regs *regs, bool is_exec)
+{
+struct debug_info *di;
+
+if (!regs || !user_mode(regs) || !p_toggle_bp_regs)
+return;
+
+di = &current->thread.debug;
+if (is_exec) {
+di->bps_disabled = 1;
+p_toggle_bp_regs(AARCH64_DBG_REG_BCR, DBG_ACTIVE_EL0, 0);
+if (di->wps_disabled)
+return;
+} else {
+di->wps_disabled = 1;
+p_toggle_bp_regs(AARCH64_DBG_REG_WCR, DBG_ACTIVE_EL0, 0);
+if (di->bps_disabled)
+return;
+}
+
+if (test_thread_flag(TIF_SINGLESTEP)) {
+di->suspended_step = 1;
+} else if (p_user_enable_ss) {
+p_user_enable_ss(current);
+} else if (!test_and_set_thread_flag(TIF_SINGLESTEP)) {
+regs->pstate |= DBG_SPSR_SS;
+}
+}
+
 static void p_hw_handler(struct perf_event *bp, struct perf_sample_data *data,
 			 struct pt_regs *regs)
 {
@@ -82,7 +135,7 @@ static void p_hw_handler(struct perf_event *bp, struct perf_sample_data *data,
 			st->records[i].hit_count++;
 			p_record_apply_mask(&st->records[i], regs);
 			spin_unlock_irqrestore(&st->lock, flags);
-			return;
+			goto out_step;
 		}
 	}
 	if (st->count < P_BP_MAX_RECORDS) {
@@ -91,6 +144,8 @@ static void p_hw_handler(struct perf_event *bp, struct perf_sample_data *data,
 		st->count++;
 	}
 	spin_unlock_irqrestore(&st->lock, flags);
+out_step:
+	p_hw_step_over(regs, st->cfg.type == P_BP_EXECUTE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -285,6 +340,7 @@ static void p_hw_attach_work(struct work_struct *work)
 	struct task_struct *t = w->task;
 	int i;
 
+	p_hw_resolve_step_syms();
 	mutex_lock(&p_hw_mutex);
 	for (i = 0; i < P_BP_MAX_POINTS; i++) {
 		if (p_hw[i].active && p_hw_scope_match(&p_hw[i].cfg, t))
