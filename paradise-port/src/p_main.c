@@ -293,7 +293,7 @@ enum {
 	P_OP_IPI_WRITE_PC = 2,
 };
 
-static long p_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+static long p_ioctl_inner(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	struct p_conn *c = f->private_data;
 
@@ -403,6 +403,19 @@ static long p_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return p_h_udp_stop(c, arg);
 	}
 	return -ENOTTY;
+}
+
+static long p_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	static int dbg_cnt;
+	long ret = p_ioctl_inner(f, cmd, arg);
+	if (cmd != P_IOC_READ && cmd != P_IOC_READ_BATCH &&
+	    cmd != P_IOC_IS_ALIVE && cmd != P_IOC_TOUCH_EVENT &&
+	    dbg_cnt < 100) {
+		dbg_cnt++;
+		printk(KERN_INFO "p_dbg ioctl cmd=0x%x ret=%ld\n", cmd, ret);
+	}
+	return ret;
 }
 
 static int p_release(struct inode *inode, struct file *file)
