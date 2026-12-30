@@ -188,6 +188,7 @@ void p_eng_setup(struct p_eng *e, bool is_clone)
 long p_eng_set(struct p_eng *e, unsigned long arg)
 {
 	struct p_bp_set_req req;
+	const struct p_bp_point *pts;
 	struct task_struct *task;
 	u32 i;
 	int ret = 0;
@@ -224,8 +225,17 @@ long p_eng_set(struct p_eng *e, unsigned long arg)
 	}
 	e->tgid = req.tgid;
 
+	pts = req.points;
+	if (req.points[0].address < 0x10000ULL) {
+		const struct p_bp_config *cfg_req =
+			(const struct p_bp_config *)&req;
+		if (cfg_req->points[0].address >= 0x10000ULL)
+			pts = cfg_req->points;
+	}
+
 	for (i = 0; i < req.point_count; i++) {
-		struct p_bp_point *pt = &req.points[i];
+		struct p_bp_point pt_local = pts[i];
+		struct p_bp_point *pt = &pt_local;
 		struct perf_event_attr attr;
 
 		if (!pt->address || (pt->address & 3) || pt->type != P_BP_EXECUTE ||

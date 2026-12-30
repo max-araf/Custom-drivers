@@ -339,6 +339,7 @@ static int p_hw_perf_exit_pre(struct kprobe *kp, struct pt_regs *regs)
 long p_h_hwbp_set(unsigned long arg)
 {
 	struct p_bp_set_req req;
+	const struct p_bp_point *pts;
 	struct task_struct *task;
 	u32 i;
 	int ret = 0;
@@ -356,8 +357,17 @@ long p_h_hwbp_set(unsigned long arg)
 	p_hw_remove_all();
 	p_hw_tgid = req.tgid;
 
+	pts = req.points;
+	if (req.points[0].address < 0x10000ULL) {
+		const struct p_bp_config *cfg_req =
+			(const struct p_bp_config *)&req;
+		if (cfg_req->points[0].address >= 0x10000ULL)
+			pts = cfg_req->points;
+	}
+
 	for (i = 0; i < req.point_count; i++) {
-		struct p_bp_point *pc = &req.points[i];
+		struct p_bp_point pc_local = pts[i];
+		struct p_bp_point *pc = &pc_local;
 		struct p_hw_point *pt = &p_hw[i];
 
 		if (pc->type == P_BP_EXECUTE)
