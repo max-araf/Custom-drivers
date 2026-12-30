@@ -79,25 +79,26 @@ jobs:
       - name: Prepare kernel build output (if needed)
         run: |
           set -e
-          KDIR="$PWD/kernel"
-          OUT="$PWD/out"
-          CLANG="${{ steps.tc.outputs.clang }}"
-          LD="${{ steps.tc.outputs.ld }}"
-          mkdir -p "$OUT"
-          # device-exact Module.symvers (CRCs must match the running kernel)
-          cp paradise-port/refs/Module.symvers "$OUT/Module.symvers"
-          if [ ! -f "$OUT/include/generated/autoconf.h" ]; then
-            echo "Prepared out/ not found - preparing headers only (no full kernel build)"
-            if [ -f "$KDIR/.config" ] && [ ! -f "$OUT/.config" ]; then cp "$KDIR/.config" "$OUT/.config"; fi
-            if [ ! -f "$OUT/.config" ] && [ -f "$KDIR/arch/arm64/configs/exynos850_defconfig" ]; then
-              make -C "$KDIR" O="$OUT" ARCH=arm64 exynos850_defconfig
-            fi
-            make -C "$KDIR" O="$OUT" ARCH=arm64 CC="$CLANG" LD="$LD" olddefconfig
-            make -C "$KDIR" O="$OUT" ARCH=arm64 CC="$CLANG" LD="$LD" prepare modules_prepare -j"$(nproc)"
-            # keep the device CRCs after prepare
-            cp paradise-port/refs/Module.symvers "$OUT/Module.symvers"
+          mkdir -p "$PWD/out"
+          CFG="$(find "$PWD" -maxdepth 4 -name darknight.config | head -n 1)"
+          if [ -n "$CFG" ]; then
+            echo "[+] Using config: $CFG"
+            cp "$CFG" "$PWD/out/.config"
           else
-            echo "Using existing prepared build output in out/"
+            echo "::error::darknight.config not found in repo"
+            exit 1
+          fi
+          MK=(make -C "$PWD/kernel" O="$PWD/out" ARCH=arm64
+              CC=clang LD=ld.lld LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++
+              CROSS_COMPILE=aarch64-linux-gnu-
+              LOCALVERSION="-Darknight"
+              KCFLAGS=-mno-outline-atomics)
+          "${MK[@]}" olddefconfig
+          "${MK[@]}" -j"$(nproc)" modules_prepare
+          SYM="$(find "$PWD" -maxdepth 4 -name Module.symvers ! -path "$PWD/out/*" | head -n 1)"
+          if [ -n "$SYM" ]; then
+            echo "[+] Using symvers: $SYM"
+            cp "$SYM" "$PWD/out/Module.symvers"
           fi
 
       - name: Build paradise.ko
@@ -112,7 +113,7 @@ jobs:
           make -C "$KDIR" O="$OUT" ARCH=arm64 \
             CC="$CLANG" LD="$LD" AR="llvm-ar" NM="llvm-nm" \
             OBJCOPY="llvm-objcopy" OBJDUMP="llvm-objdump" STRIP="llvm-strip" \
-            M="$MODDIR" modules -j"$(nproc)"
+            M="$MODDIR" -k modules -j"$(nproc)"
           ls -la "$MODDIR/paradise.ko"
           modinfo "$MODDIR/paradise.ko" || true
 
@@ -136,6 +137,7 @@ jobs:
           head -22 paradise-loader.sh
 
       - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: paradise-4.19.325
