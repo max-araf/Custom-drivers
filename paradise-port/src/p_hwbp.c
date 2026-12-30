@@ -30,7 +30,7 @@
 
 #include "p_drv.h"
 
-#define P_HW_MAX_SLOTS	128
+#define P_HW_MAX_SLOTS	512
 
 struct p_hw_slot {
 	struct perf_event *perf;
@@ -139,7 +139,7 @@ static int p_hw_attach_task(struct p_hw_point *pt, struct task_struct *t)
 
 	hw_breakpoint_init(&attr);
 	attr.bp_addr = pt->cfg.address;
-	attr.bp_len = pt->cfg.length;
+	attr.bp_len = (hwtype == HW_BREAKPOINT_X) ? HW_BREAKPOINT_LEN_4 : pt->cfg.length;
 	attr.bp_type = hwtype;
 	attr.disabled = 0;
 	attr.exclude_kernel = 1;
@@ -171,9 +171,13 @@ static int p_hw_attach_task(struct p_hw_point *pt, struct task_struct *t)
 
 static int p_hw_attach_all(struct p_hw_point *pt, struct task_struct *leader)
 {
-	struct task_struct *batch[P_HW_MAX_SLOTS];
+	struct task_struct **batch;
 	struct task_struct *t;
 	int n = 0, i, ret = 0, ok = 0;
+
+	batch = kmalloc_array(P_HW_MAX_SLOTS, sizeof(*batch), GFP_KERNEL);
+	if (!batch)
+		return -ENOMEM;
 
 	rcu_read_lock();
 	for_each_thread(leader, t) {
@@ -186,8 +190,10 @@ static int p_hw_attach_all(struct p_hw_point *pt, struct task_struct *leader)
 	}
 	rcu_read_unlock();
 
-	if (n == 0)
+	if (n == 0) {
+		kfree(batch);
 		return -ESRCH;
+	}
 
 	for (i = 0; i < n; i++) {
 		int r = p_hw_attach_task(pt, batch[i]);
@@ -200,6 +206,7 @@ static int p_hw_attach_all(struct p_hw_point *pt, struct task_struct *leader)
 		}
 		put_task_struct(batch[i]);
 	}
+	kfree(batch);
 	if (n && !ok)
 		return ret ? ret : -ESRCH;
 	return 0;
@@ -353,6 +360,8 @@ long p_h_hwbp_set(unsigned long arg)
 		struct p_bp_point *pc = &req.points[i];
 		struct p_hw_point *pt = &p_hw[i];
 
+		if (pc->type == P_BP_EXECUTE)
+			pc->length = 4;
 		if (!pc->address || pc->length < 1 || pc->length > 8 ||
 		    pc->scope > P_BP_ALL_THREADS) {
 			ret = -EINVAL;
@@ -362,9 +371,7 @@ long p_h_hwbp_set(unsigned long arg)
 			ret = -EINVAL;
 			break;
 		}
-		/* an execute breakpoint must be 4-byte aligned, length 4 */
-		if (pc->type == P_BP_EXECUTE &&
-		    ((pc->address & 3) || pc->length != 4)) {
+		if (pc->type == P_BP_EXECUTE && (pc->address & 3)) {
 			ret = -EINVAL;
 			break;
 		}
