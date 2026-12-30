@@ -68,6 +68,14 @@ jobs:
           cp paradise-port/refs/verify.txt "$MODDIR/refs/verify.txt"
           ls -la "$MODDIR"
 
+      - name: Clone kernel source
+        run: |
+          if [ ! -f kernel/Makefile ]; then
+            rm -rf kernel
+            git clone --depth=1 --branch lineage-24.0 \
+              https://github.com/Samsung-Galaxy-A13-A135F-Development/android_kernel_samsung_exynos850.git kernel
+          fi
+
       - name: Prepare kernel build output (if needed)
         run: |
           set -e
