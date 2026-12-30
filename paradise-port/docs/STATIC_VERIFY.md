@@ -66,3 +66,29 @@ Two defects were found and fixed during this pass:
   would have failed that job, so it is now fixed before the first run.
 - Field-level ABI checks for structs not listed in `p_abi.h` are covered by the
   library header assertions and the 5.10 module disassembly, unchanged.
+
+## 5. Second pass (4.19 runtime fixes)
+
+Host-side syntax check only (the kernel tree was not rebuilt).
+
+* All C sources were parsed with `gcc -fsyntax-only` against a stub header
+  set (LP64, same struct layouts) — zero syntax errors, zero warnings in the
+  touched files.
+* Fixes folded in from the device compile/test round:
+  - `p_main.c`: `#include <linux/anon_inodes.h>`; supercall argument unwrap
+    for `__arm64_sys_reboot(const struct pt_regs *)`; `task_work` based fd
+    installation; stealth workqueue; no prints/exports.
+  - `p_mem.c`: `thread.uw.tp_value`; record helpers rewritten to the official
+    71-field mask map (full X0-X29/LR/SP/PSTATE/FPCR/FPSR/Q0-Q31 read+write);
+    `p_record_fp_sync()` (kernel_neon_begin/end) so the SIMD snapshot is live.
+  - `p_hwbp.c`: per-thread registration on every thread of the TGID
+    (`for_each_thread` + `register_user_hw_breakpoint`), thread-follow via
+    `wake_up_new_task` kprobe, slot cleanup on `do_exit` /
+    `perf_event_exit_task`, scope filter (main / others / all).
+  - `p_engine.c`, `p_ipi.c`: `thread.uw.fpsimd_state` (was
+    `thread.fpsimd_state`); `struct user_fpsimd_state` type.
+  - `p_touch.c`: `class_dev_iter_init(&iter, &input_class, ...)`.
+  - `p_shadow.c`: `#ifdef CONFIG_MMU_NOTIFIER` around the notifier hook (the
+    config disables it); exit_mmap/mmput kprobes are the active fallback.
+  - `p_gyro.c`: replaced by -ENODEV stubs (no hrtimer, no float, no kprobe).
+* `p_abi.h` is unchanged in size (p_bp_record still 848 bytes).

@@ -25,7 +25,10 @@ paradise-port/
 │   └── Makefile
 ├── refs/                     # device Module.symvers, clang-version.txt, verify.txt, module-build.log
 ├── tools/verify_module.py    # symbol / CRC / vermagic / ABI checker
+├── tools/gen_loader.py       # builds paradise-loader.sh (embeds paradise.ko, base64)
+├── termux-apply.sh           # one-shot Termux script: copy into repo, commit, push
 ├── docs/ABI_REPORT.md        # decoded ABI + porting notes
+├── docs/STATIC_VERIFY.md     # host-side static verification log
 └── .github/workflows/build-paradise.yml
 ```
 
@@ -38,7 +41,13 @@ paradise-port/
    workflow (`workflow_dispatch` or push under `rtdev_mod/paradise_4.19.325/**`).
 3. It uses the repo's `kernel/` + prepared `out/` (no kernel rebuild), copies
    your device-exact `Module.symvers` into `out/`, builds with Neutron Clang 24,
-   runs `tools/verify_module.py`, and uploads `paradise.ko` + `verify-result.txt`.
+   runs `tools/verify_module.py`, generates `paradise-loader.sh`
+   (via `tools/gen_loader.py`) and uploads `paradise.ko`,
+   `paradise-loader.sh` + `verify-result.txt` as artifacts.
+4. On the device: push `paradise-loader.sh` to `/data/local/tmp/` and run
+   `su -c "sh /data/local/tmp/paradise-loader.sh"` — it decodes the embedded
+   module to `/data/local/tmp/.p.ko`, insmods it and deletes the temp file
+   immediately (even on failure).
 
 ## Manual build
 
@@ -65,3 +74,33 @@ make -C src KDIR=<kernel-src> OUT=<out-dir> \
   sampling are implemented.
 - PAC key ioctls return `-EOPNOTSUPP` because 4.19 `thread_struct` has no
   per-thread PAC key storage; the library handles this without crashing.
+
+
+## 4.19 runtime fixes in this revision
+
+* **Supercall** — `__arm64_sys_reboot()` receives `const struct pt_regs *` in
+  x0 (arm64 syscall wrapper), and with `CONFIG_VMAP_STACK=y` that pointer is
+  a vmalloc address (below `PAGE_OFFSET`). The hook now accepts any canonical
+  kernel pointer (`>> 48 == 0xffff`), reads the 4 words with
+  `__copy_from_user()` and also handles the direct-argument layout. The fd
+  installation moved into a `task_work` callback (process context) instead of
+  allocating inside the kprobe.
+* **HWBP** — every point is registered on every matching thread of the TGID
+  (`for_each_thread`), new threads are followed via `wake_up_new_task`, slots
+  are dropped on `do_exit` / `perf_event_exit_task`. The handler captures and
+  rewrites the full register file (X0-X30, SP, PC, PSTATE, FPCR/FPSR, Q0-Q31)
+  using the official 71-field mask map, with `kernel_neon_begin/end` to make
+  the SIMD snapshot live before it is read.
+* **Stealth** — module unlinked from the module list + `/sys/module` 300 ms
+  after init, no printk, no EXPORT_SYMBOL.
+* **Gyro** — stubbed (`-ENODEV`), no hrtimer/float/kprobe.
+* **mmu_notifier** — guarded by `#ifdef CONFIG_MMU_NOTIFIER` (disabled in
+  darknight.config), exit_mmap/mmput kprobes are the active lifecycle hooks.
+
+## Still true
+
+* ABI (ioctl words, struct sizes/offsets, supercall magic, record mask map)
+  matches the official 5.10.252 module and `libparadise_api.a`; enforced with
+  compile-time assertions in `src/p_abi.h`.
+* ptebp/clonebp use the perf execute-breakpoint backend; PAC key ioctls return
+  `-EOPNOTSUPP` (4.19 has no per-thread PAC key storage).
