@@ -14,10 +14,11 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-          submodules: recursive
+        run: |
+          rm -rf ./* ./.[!.]* 2>/dev/null || true
+          git clone --depth=1 --recurse-submodules --shallow-submodules \
+            --branch "${GITHUB_REF_NAME:-main}" \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
 
       - name: Inspect repo layout
         run: |
