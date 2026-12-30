@@ -139,7 +139,8 @@ static void p_eng_handler(struct perf_event *bp, struct perf_sample_data *data,
 	if (!p_eng_scope_match(e, &pt->cfg))
 		return;
 
-	p_record_from_regs(&rec, regs, regs->pc, regs->regs[0], -1);
+	p_record_fp_sync();
+	p_record_capture(&rec, regs, regs->pc, -1);
 
 	spin_lock_irqsave(&pt->lock, flags);
 

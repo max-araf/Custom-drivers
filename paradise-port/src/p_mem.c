@@ -17,6 +17,9 @@
 #include <linux/dcache.h>
 #include <linux/errno.h>
 #include <linux/string.h>
+#include <linux/thread_info.h>
+#include <asm/fpsimd.h>
+#include <asm/neon.h>
 
 #include "p_drv.h"
 
@@ -439,9 +442,100 @@ long p_h_bind_pacga(unsigned long arg)
 /* ------------------------------------------------------------------ */
 /* breakpoint record helpers                                           */
 /* ------------------------------------------------------------------ */
-void p_record_from_regs(struct p_bp_record *rec, const struct pt_regs *regs,
-			u64 pc, u64 orig_x0, int syscallno)
+static inline u8 p_mask_get(const u8 *mask, int f)
 {
+	return (u8)((mask[f >> 2] >> ((f & 3) * 2)) & 0x3);
+}
+
+static inline void p_mask_put(u8 *mask, int f, u8 op)
+{
+	u8 sh = (u8)((f & 3) * 2);
+	u8 *b = &mask[f >> 2];
+
+	*b = (u8)((*b & ~(0x3u << sh)) | ((op & 0x3u) << sh));
+}
+
+void p_mask_set_all_read(struct p_bp_record *rec)
+{
+	int f;
+
+	memset(rec->mask, 0, sizeof(rec->mask));
+	for (f = 0; f < P_BP_MASK_FIELDS; f++)
+		p_mask_put(rec->mask, f, P_BP_OP_READ);
+}
+
+/*
+ * Refresh the FP/SIMD snapshot stored in current->thread.uw.fpsimd_state.
+ *
+ * When TIF_FOREIGN_FPSTATE is clear the hardware registers still hold the
+ * interrupted task's live FP state and the in-memory copy is stale.
+ * kernel_neon_begin() saves the live state into thread.uw.fpsimd_state and
+ * marks the task as foreign, so the return-to-user path reloads the (possibly
+ * modified) memory state back into hardware.
+ */
+void p_record_fp_sync(void)
+{
+	if (test_thread_flag(TIF_FOREIGN_FPSTATE))
+		return;
+
+	kernel_neon_begin();
+	kernel_neon_end();
+}
+
+static void p_field_store(struct p_bp_record *rec, struct pt_regs *regs,
+			  struct user_fpsimd_state *fp, int f)
+{
+	if (f == P_BP_MFIELD_PC)
+		rec->pc = regs->pc;
+	else if (f == P_BP_MFIELD_LR)
+		rec->lr = regs->regs[30];
+	else if (f == P_BP_MFIELD_SP)
+		rec->sp = regs->sp;
+	else if (f == P_BP_MFIELD_ORIG_X0)
+		rec->orig_x0 = regs->regs[0];
+	else if (f == P_BP_MFIELD_SYSCALLNO)
+		rec->syscallno = -1;
+	else if (f == P_BP_MFIELD_PSTATE)
+		rec->pstate = regs->pstate;
+	else if (f >= P_BP_MFIELD_X0 && f < P_BP_MFIELD_X0 + 30)
+		rec->x[f - P_BP_MFIELD_X0] = regs->regs[f - P_BP_MFIELD_X0];
+	else if (f == P_BP_MFIELD_FPCR)
+		rec->fpcr = fp->fpcr;
+	else if (f == P_BP_MFIELD_FPSR)
+		rec->fpsr = fp->fpsr;
+	else if (f >= P_BP_MFIELD_Q0 && f < P_BP_MASK_FIELDS)
+		memcpy(&rec->q[f - P_BP_MFIELD_Q0],
+		       &fp->vregs[f - P_BP_MFIELD_Q0], 16);
+}
+
+static void p_field_apply(struct p_bp_record *rec, struct pt_regs *regs,
+			  struct user_fpsimd_state *fp, int f)
+{
+	if (f == P_BP_MFIELD_PC)
+		regs->pc = rec->pc;
+	else if (f == P_BP_MFIELD_LR)
+		regs->regs[30] = rec->lr;
+	else if (f == P_BP_MFIELD_SP)
+		regs->sp = rec->sp;
+	else if (f == P_BP_MFIELD_PSTATE)
+		regs->pstate = rec->pstate;
+	else if (f >= P_BP_MFIELD_X0 && f < P_BP_MFIELD_X0 + 30)
+		regs->regs[f - P_BP_MFIELD_X0] = rec->x[f - P_BP_MFIELD_X0];
+	else if (f == P_BP_MFIELD_FPCR)
+		fp->fpcr = rec->fpcr;
+	else if (f == P_BP_MFIELD_FPSR)
+		fp->fpsr = rec->fpsr;
+	else if (f >= P_BP_MFIELD_Q0 && f < P_BP_MASK_FIELDS)
+		memcpy(&fp->vregs[f - P_BP_MFIELD_Q0],
+		       &rec->q[f - P_BP_MFIELD_Q0], 16);
+	/* orig_x0 / syscallno have no pt_regs storage on 4.19: writes ignored */
+}
+
+/* Fill every field of a record from the live CPU state. */
+void p_record_capture(struct p_bp_record *rec, const struct pt_regs *regs,
+		      u64 pc, int syscallno)
+{
+	struct user_fpsimd_state *fp = &current->thread.uw.fpsimd_state;
 	int i;
 
 	memset(rec, 0, sizeof(*rec));
@@ -449,37 +543,35 @@ void p_record_from_regs(struct p_bp_record *rec, const struct pt_regs *regs,
 	rec->pc = pc;
 	rec->lr = regs->regs[30];
 	rec->sp = regs->sp;
-	rec->orig_x0 = orig_x0;
+	rec->orig_x0 = regs->regs[0];
 	rec->syscallno = syscallno;
 	rec->pstate = regs->pstate;
 	for (i = 0; i < 30; i++)
 		rec->x[i] = regs->regs[i];
-	rec->fpsr = 0;
-	rec->fpcr = 0;
+	rec->fpcr = fp->fpcr;
+	rec->fpsr = fp->fpsr;
+	for (i = 0; i < 32; i++)
+		memcpy(&rec->q[i], &fp->vregs[i], 16);
 }
 
 /*
- * Apply the mask write operations to the live pt_regs.
- * mask has 2 bits per register: 0 none, 1 read, 2 write.
+ * Walk the 2-bit-per-field mask:
+ *   op 1 (READ)  live -> record
+ *   op 2 (WRITE) record -> live
+ * Matches the official 5.10.252 module field order (see p_abi.h).
  */
 void p_record_apply_mask(struct p_bp_record *rec, struct pt_regs *regs)
 {
-	int i;
+	struct user_fpsimd_state *fp = &current->thread.uw.fpsimd_state;
+	int f;
 
-	for (i = 0; i < 30; i++) {
-		int byte = i >> 2;
-		int off = (i & 3) << 1;
-		u8 op = (rec->mask[byte] >> off) & 0x3;
+	for (f = 0; f < P_BP_MASK_FIELDS; f++) {
+		u8 op = p_mask_get(rec->mask, f);
 
-		if (op == P_BP_OP_WRITE)
-			regs->regs[i] = rec->x[i];
-	}
-	/* PC */
-	{
-		int byte = 0 >> 2, off = 0;
-		u8 op = (rec->mask[byte] >> off) & 0x3;
-		if (op == P_BP_OP_WRITE)
-			regs->pc = rec->pc;
+		if (op == P_BP_OP_READ)
+			p_field_store(rec, regs, fp, f);
+		else if (op == P_BP_OP_WRITE)
+			p_field_apply(rec, regs, fp, f);
 	}
 }
 

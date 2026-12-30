@@ -1,25 +1,38 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * paradise — hardware breakpoint engine (4.19.325 ARM64, multi-thread safe)
+ * paradise — hardware breakpoint engine (4.19.325 ARM64)
+ *
+ * Every configured point is installed on *all* matching threads of the
+ * target process group (scope: main thread / other threads / all threads)
+ * using register_user_hw_breakpoint()/unregister_hw_breakpoint().
+ * Threads created after the point was armed are picked up through a kprobe
+ * on wake_up_new_task(); exiting threads are dropped via kprobes on
+ * do_exit()/perf_event_exit_task().
+ *
+ * The overflow handler snapshots the full register file (X0-X30, SP, PC,
+ * PSTATE, FPCR/FPSR, Q0-Q31) and applies the record mask in both directions
+ * so a record can read and rewrite any register, including the SIMD one.
  */
 #include <linux/kernel.h>
 #include <linux/sched.h>
-#include <linux/sched/task.h>
 #include <linux/sched/signal.h>
-#include <linux/rcupdate.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/uaccess.h>
 #include <linux/errno.h>
 #include <linux/spinlock.h>
+#include <linux/mutex.h>
+#include <linux/kprobes.h>
+#include <linux/workqueue.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/perf_event.h>
 
 #include "p_drv.h"
 
-#define P_HW_MAX_THREADS 1024U
+#define P_HW_MAX_SLOTS	128
 
-struct p_hw_binding {
+struct p_hw_slot {
 	struct perf_event *perf;
 	struct task_struct *task;
 };
@@ -27,8 +40,7 @@ struct p_hw_binding {
 struct p_hw_point {
 	bool active;
 	struct p_bp_point cfg;
-	struct p_hw_binding *bindings;
-	u32 binding_count;
+	struct p_hw_slot slots[P_HW_MAX_SLOTS];
 	struct p_bp_record *records;
 	u32 count;
 	spinlock_t lock;
@@ -36,94 +48,54 @@ struct p_hw_point {
 
 static struct p_hw_point p_hw[P_BP_MAX_POINTS];
 static DEFINE_MUTEX(p_hw_mutex);
+static DEFINE_SPINLOCK(p_hw_slot_lock);
 static int p_hw_tgid;
 
-static inline bool p_mask_nonempty(const u8 *mask, size_t len)
-{
-	size_t i;
+static struct kprobe p_kp_wakeup;
+static struct kprobe p_kp_exit;
+static struct kprobe p_kp_perf_exit;
+static bool p_hw_kp_wakeup_ok;
+static bool p_hw_kp_exit_ok;
+static bool p_hw_kp_perf_exit_ok;
 
-	for (i = 0; i < len; i++) {
-		if (mask[i])
-			return true;
-	}
-	return false;
-}
-
-static void p_hw_query_caps(u64 *brps, u64 *wrps)
-{
-#ifdef CONFIG_ARM64
-	u64 dfr0 = 0;
-
-	asm volatile("mrs %0, id_aa64dfr0_el1" : "=r"(dfr0));
-	*brps = ((dfr0 >> 12) & 0xfULL) + 1ULL;
-	*wrps = ((dfr0 >> 20) & 0xfULL) + 1ULL;
-#else
-	*brps = 4;
-	*wrps = 4;
-#endif
-}
-
+/* ------------------------------------------------------------------ */
+/* breakpoint handler                                                  */
+/* ------------------------------------------------------------------ */
 static void p_hw_handler(struct perf_event *bp, struct perf_sample_data *data,
 			 struct pt_regs *regs)
 {
 	struct p_hw_point *st = bp->overflow_handler_context;
+	struct p_bp_record rec;
 	unsigned long flags;
 	u32 i;
-	int wildcard_idx = -1;
 
-	if (!st || !regs || !user_mode(regs))
+	if (!st)
 		return;
-	if (!READ_ONCE(st->active) || !st->records)
-		return;
+
+	/* refresh thread.uw.fpsimd_state so Q0-Q31 are the live values */
+	p_record_fp_sync();
+	p_record_capture(&rec, regs, regs->pc, -1);
 
 	spin_lock_irqsave(&st->lock, flags);
-	if (!READ_ONCE(st->active) || !st->records) {
-		spin_unlock_irqrestore(&st->lock, flags);
-		return;
-	}
-
-	/* 1. Exact PC match */
 	for (i = 0; i < st->count; i++) {
-		if (st->records[i].pc == regs->pc) {
+		if (st->records[i].pc == rec.pc) {
 			st->records[i].hit_count++;
 			p_record_apply_mask(&st->records[i], regs);
 			spin_unlock_irqrestore(&st->lock, flags);
 			return;
 		}
-		if (wildcard_idx < 0 && st->records[i].pc == 0 &&
-		    p_mask_nonempty(st->records[i].mask,
-				    sizeof(st->records[i].mask))) {
-			wildcard_idx = (int)i;
-		}
 	}
-
-	/* 2. Pre-armed wildcard record (pc == 0 with active READ/WRITE mask) */
-	if (wildcard_idx >= 0) {
-		struct p_bp_record *w = &st->records[wildcard_idx];
-
-		if (st->cfg.type == P_BP_EXECUTE)
-			w->pc = regs->pc;
-		w->hit_count++;
-		p_record_apply_mask(w, regs);
-		spin_unlock_irqrestore(&st->lock, flags);
-		return;
-	}
-
-	/* 3. First hit at this PC: write directly into table (zero stack bloat) */
 	if (st->count < P_BP_MAX_RECORDS) {
-		struct p_bp_record *slot = &st->records[st->count];
-
-		memset(slot, 0, sizeof(*slot));
-		p_record_from_regs(slot, regs, regs->pc, regs->orig_x0,
-				   regs->syscallno);
-		if (slot->hit_count == 0)
-			slot->hit_count = 1;
+		p_mask_set_all_read(&rec);
+		st->records[st->count] = rec;
 		st->count++;
 	}
-
 	spin_unlock_irqrestore(&st->lock, flags);
 }
 
+/* ------------------------------------------------------------------ */
+/* helpers                                                             */
+/* ------------------------------------------------------------------ */
 static int p_bp_type_to_hw(u32 type)
 {
 	switch (type) {
@@ -140,264 +112,316 @@ static int p_bp_type_to_hw(u32 type)
 	}
 }
 
-static void p_hw_teardown_point_locked(struct p_hw_point *pt)
+static bool p_hw_scope_match(const struct p_bp_point *cfg,
+			     struct task_struct *t)
 {
-	u32 j;
+	switch (cfg->scope) {
+	case P_BP_MAIN_THREAD:
+		return t->pid == t->tgid;
+	case P_BP_OTHER_THREADS:
+		return t->pid != t->tgid;
+	case P_BP_ALL_THREADS:
+		return true;
+	}
+	return false;
+}
 
-	WRITE_ONCE(pt->active, false);
-	smp_wmb();
+static int p_hw_attach_task(struct p_hw_point *pt, struct task_struct *t)
+{
+	struct perf_event_attr attr;
+	struct perf_event *perf;
+	unsigned long flags;
+	int hwtype, i, free_idx = -1;
 
-	if (pt->bindings) {
-		for (j = 0; j < pt->binding_count; j++) {
-			if (pt->bindings[j].perf) {
-				unregister_hw_breakpoint(pt->bindings[j].perf);
-				pt->bindings[j].perf = NULL;
-			}
-			if (pt->bindings[j].task) {
-				p_task_put(pt->bindings[j].task);
-				pt->bindings[j].task = NULL;
-			}
+	hwtype = p_bp_type_to_hw(pt->cfg.type);
+	if (hwtype < 0)
+		return -EINVAL;
+
+	hw_breakpoint_init(&attr);
+	attr.bp_addr = pt->cfg.address;
+	attr.bp_len = pt->cfg.length;
+	attr.bp_type = hwtype;
+	attr.disabled = 0;
+	attr.exclude_kernel = 1;
+	attr.exclude_hv = 1;
+	attr.pinned = 1;
+
+	perf = register_user_hw_breakpoint(&attr, p_hw_handler, pt, t);
+	if (IS_ERR(perf))
+		return PTR_ERR(perf);
+
+	spin_lock_irqsave(&p_hw_slot_lock, flags);
+	for (i = 0; i < P_HW_MAX_SLOTS; i++) {
+		if (!pt->slots[i].perf && !pt->slots[i].task) {
+			free_idx = i;
+			break;
 		}
-		vfree(pt->bindings);
-		pt->bindings = NULL;
 	}
-	pt->binding_count = 0;
-
-	if (pt->records) {
-		vfree(pt->records);
-		pt->records = NULL;
+	if (free_idx < 0) {
+		spin_unlock_irqrestore(&p_hw_slot_lock, flags);
+		unregister_hw_breakpoint(perf);
+		return -ENOSPC;
 	}
-	pt->count = 0;
-	memset(&pt->cfg, 0, sizeof(pt->cfg));
+	get_task_struct(t);
+	pt->slots[free_idx].perf = perf;
+	pt->slots[free_idx].task = t;
+	spin_unlock_irqrestore(&p_hw_slot_lock, flags);
+	return 0;
 }
 
-static void p_hw_teardown_all_locked(void)
+static int p_hw_attach_all(struct p_hw_point *pt, struct task_struct *leader)
 {
-	u32 i;
-
-	for (i = 0; i < P_BP_MAX_POINTS; i++)
-		p_hw_teardown_point_locked(&p_hw[i]);
-	p_hw_tgid = 0;
-}
-
-static u32 p_hw_collect_threads(struct task_struct *seed, u32 scope,
-				struct task_struct **out, u32 max_out)
-{
-	struct task_struct *leader, *t;
-	u32 n = 0;
+	struct task_struct *batch[P_HW_MAX_SLOTS];
+	struct task_struct *t;
+	int n = 0, i, ret = 0, ok = 0;
 
 	rcu_read_lock();
-	leader = seed->group_leader ? seed->group_leader : seed;
-
-	if (scope == 0) { /* PARADISE_BP_MAIN_THREAD */
-		if (pid_alive(leader) && !(leader->flags & PF_EXITING) &&
-		    leader->exit_state == 0) {
-			get_task_struct(leader);
-			out[n++] = leader;
-		}
-	} else {
-		for_each_thread(leader, t) {
-			if (n >= max_out)
-				break;
-			if (scope == 1 && t == leader) /* OTHER_THREADS */
-				continue;
-			if (!pid_alive(t) || (t->flags & PF_EXITING) ||
-			    t->exit_state != 0)
-				continue;
-			get_task_struct(t);
-			out[n++] = t;
-		}
+	for_each_thread(leader, t) {
+		if (n >= P_HW_MAX_SLOTS)
+			break;
+		if (!p_hw_scope_match(&pt->cfg, t))
+			continue;
+		get_task_struct(t);
+		batch[n++] = t;
 	}
-
 	rcu_read_unlock();
-	return n;
+
+	if (n == 0)
+		return -ESRCH;
+
+	for (i = 0; i < n; i++) {
+		int r = p_hw_attach_task(pt, batch[i]);
+
+		if (r) {
+			if (!ret)
+				ret = r;
+		} else {
+			ok++;
+		}
+		put_task_struct(batch[i]);
+	}
+	if (n && !ok)
+		return ret ? ret : -ESRCH;
+	return 0;
 }
 
-long p_h_hwbp_set(unsigned long arg)
+/* Drop every slot that belongs to @t without unregistering (the perf core
+ * tears the events down itself while the task exits). */
+static void p_hw_clear_task_slots(struct task_struct *t)
 {
-	struct p_bp_set_req *req;
-	struct task_struct *seed;
-	struct task_struct **targets = NULL;
-	u32 i, j;
-	int ret = 0;
+	unsigned long flags;
+	int i, j, n = 0;
 
-	req = kzalloc(sizeof(*req), GFP_KERNEL);
-	if (!req)
-		return -ENOMEM;
+	spin_lock_irqsave(&p_hw_slot_lock, flags);
+	for (i = 0; i < P_BP_MAX_POINTS; i++) {
+		if (!p_hw[i].active)
+			continue;
+		for (j = 0; j < P_HW_MAX_SLOTS; j++) {
+			if (p_hw[i].slots[j].task == t) {
+				p_hw[i].slots[j].perf = NULL;
+				p_hw[i].slots[j].task = NULL;
+				n++;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&p_hw_slot_lock, flags);
 
-	if (copy_from_user(req, (void __user *)arg, sizeof(*req))) {
-		kfree(req);
-		return -EFAULT;
-	}
-	if (req->point_count == 0 || req->point_count > P_BP_MAX_POINTS) {
-		kfree(req);
-		return -EINVAL;
-	}
+	while (n--)
+		put_task_struct(t);
+}
 
-	seed = p_task_get(req->tgid);
-	if (!seed) {
-		kfree(req);
-		return -ESRCH;
-	}
+static void p_hw_remove_all(void)
+{
+	unsigned long flags;
+	int i, j;
 
-	targets = vzalloc(P_HW_MAX_THREADS * sizeof(*targets));
-	if (!targets) {
-		p_task_put(seed);
-		kfree(req);
-		return -ENOMEM;
+	for (i = 0; i < P_BP_MAX_POINTS; i++) {
+		struct p_hw_point *pt = &p_hw[i];
+
+		for (j = 0; j < P_HW_MAX_SLOTS; j++) {
+			struct perf_event *perf;
+			struct task_struct *t;
+
+			spin_lock_irqsave(&p_hw_slot_lock, flags);
+			perf = pt->slots[j].perf;
+			t = pt->slots[j].task;
+			pt->slots[j].perf = NULL;
+			pt->slots[j].task = NULL;
+			spin_unlock_irqrestore(&p_hw_slot_lock, flags);
+
+			if (perf)
+				unregister_hw_breakpoint(perf);
+			if (t)
+				put_task_struct(t);
+		}
+		if (pt->records) {
+			vfree(pt->records);
+			pt->records = NULL;
+		}
+		pt->active = false;
+		pt->count = 0;
+		memset(&pt->cfg, 0, sizeof(pt->cfg));
 	}
+}
+
+/* ------------------------------------------------------------------ */
+/* thread lifecycle hooks                                              */
+/* ------------------------------------------------------------------ */
+struct p_hw_attach {
+	struct work_struct work;
+	struct task_struct *task;
+};
+
+static void p_hw_attach_work(struct work_struct *work)
+{
+	struct p_hw_attach *w = container_of(work, struct p_hw_attach, work);
+	struct task_struct *t = w->task;
+	int i;
 
 	mutex_lock(&p_hw_mutex);
-	p_hw_teardown_all_locked();
-	p_hw_tgid = req->tgid;
+	for (i = 0; i < P_BP_MAX_POINTS; i++) {
+		if (p_hw[i].active && p_hw_scope_match(&p_hw[i].cfg, t))
+			p_hw_attach_task(&p_hw[i], t);
+	}
+	mutex_unlock(&p_hw_mutex);
 
-	for (i = 0; i < req->point_count; i++) {
-		struct p_bp_point *pt = &req->points[i];
-		struct perf_event_attr attr;
-		u32 t_count, b_idx = 0;
-		int hwtype;
-		int last_err = -ESRCH;
+	kfree(w);
+	put_task_struct(t);
+}
 
-		if (!pt->address || pt->length < 1 || pt->length > 8 ||
-		    pt->scope > P_BP_ALL_THREADS) {
+static int p_hw_wakeup_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	struct task_struct *p = (struct task_struct *)regs->regs[0];
+	struct p_hw_attach *w;
+	int tgid;
+
+	if (!p)
+		return 0;
+	tgid = READ_ONCE(p_hw_tgid);
+	if (!tgid || p->tgid != tgid)
+		return 0;
+
+	w = kmalloc(sizeof(*w), GFP_ATOMIC);
+	if (!w)
+		return 0;
+	get_task_struct(p);
+	w->task = p;
+	INIT_WORK(&w->work, p_hw_attach_work);
+	schedule_work(&w->work);
+	return 0;
+}
+
+static int p_hw_exit_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	p_hw_clear_task_slots(current);
+	return 0;
+}
+
+static int p_hw_perf_exit_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	struct task_struct *t = (struct task_struct *)regs->regs[0];
+
+	if (t)
+		p_hw_clear_task_slots(t);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* ioctls                                                              */
+/* ------------------------------------------------------------------ */
+long p_h_hwbp_set(unsigned long arg)
+{
+	struct p_bp_set_req req;
+	struct task_struct *task;
+	u32 i;
+	int ret = 0;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	if (req.point_count == 0 || req.point_count > P_BP_MAX_POINTS)
+		return -EINVAL;
+
+	task = p_task_get(req.tgid);
+	if (!task)
+		return -ESRCH;
+
+	mutex_lock(&p_hw_mutex);
+	p_hw_remove_all();
+	p_hw_tgid = req.tgid;
+
+	for (i = 0; i < req.point_count; i++) {
+		struct p_bp_point *pc = &req.points[i];
+		struct p_hw_point *pt = &p_hw[i];
+
+		if (!pc->address || pc->length < 1 || pc->length > 8 ||
+		    pc->scope > P_BP_ALL_THREADS) {
 			ret = -EINVAL;
 			break;
 		}
-		hwtype = p_bp_type_to_hw(pt->type);
-		if (hwtype < 0) {
+		if (p_bp_type_to_hw(pc->type) < 0) {
+			ret = -EINVAL;
+			break;
+		}
+		/* an execute breakpoint must be 4-byte aligned, length 4 */
+		if (pc->type == P_BP_EXECUTE &&
+		    ((pc->address & 3) || pc->length != 4)) {
 			ret = -EINVAL;
 			break;
 		}
 
-		t_count = p_hw_collect_threads(seed, pt->scope, targets,
-					       P_HW_MAX_THREADS);
-		if (t_count == 0) {
-			ret = -ESRCH;
-			break;
-		}
-
-		p_hw[i].records = vzalloc(P_BP_MAX_RECORDS *
-					  sizeof(struct p_bp_record));
-		p_hw[i].bindings = vzalloc(t_count *
-					   sizeof(struct p_hw_binding));
-		if (!p_hw[i].records || !p_hw[i].bindings) {
-			for (j = 0; j < t_count; j++)
-				p_task_put(targets[j]);
+		pt->records = vzalloc(P_BP_MAX_RECORDS *
+				      sizeof(struct p_bp_record));
+		if (!pt->records) {
 			ret = -ENOMEM;
 			break;
 		}
+		spin_lock_init(&pt->lock);
+		pt->cfg = *pc;
+		pt->count = 0;
 
-		spin_lock_init(&p_hw[i].lock);
-		p_hw[i].cfg = *pt;
-		p_hw[i].count = 0;
-		p_hw[i].binding_count = 0;
-		WRITE_ONCE(p_hw[i].active, true);
-		smp_wmb();
-
-		hw_breakpoint_init(&attr);
-		if (pt->type == P_BP_EXECUTE) {
-			attr.bp_addr = pt->address & ~3ULL;
-			attr.bp_len = HW_BREAKPOINT_LEN_4;
-		} else {
-			attr.bp_addr = pt->address;
-			attr.bp_len = pt->length;
-		}
-		attr.bp_type = hwtype;
-		attr.disabled = 0;
-		attr.exclude_kernel = 1;
-		attr.exclude_hv = 1;
-		attr.inherit = (pt->scope != 0) ? 1 : 0;
-
-		for (j = 0; j < t_count; j++) {
-			struct task_struct *t = targets[j];
-			struct perf_event *ev;
-
-			ev = register_user_hw_breakpoint(&attr, p_hw_handler,
-							 &p_hw[i], t);
-			if (IS_ERR(ev) && PTR_ERR(ev) == -EINVAL &&
-			    attr.inherit) {
-				attr.inherit = 0;
-				ev = register_user_hw_breakpoint(&attr,
-								 p_hw_handler,
-								 &p_hw[i], t);
-			}
-
-			if (IS_ERR(ev)) {
-				last_err = (int)PTR_ERR(ev);
-				p_task_put(t);
-				/* Skip short-lived threads that already exited */
-				if (pt->scope != 0 && last_err == -ESRCH)
-					continue;
-				if (last_err == -ENOSPC) {
-					ret = -ENOSPC;
-					/* Release remaining unconsumed refs */
-					for (j = j + 1; j < t_count; j++)
-						p_task_put(targets[j]);
-					break;
-				}
-				continue;
-			}
-
-			p_hw[i].bindings[b_idx].perf = ev;
-			p_hw[i].bindings[b_idx].task = t;
-			b_idx++;
-		}
-
-		p_hw[i].binding_count = b_idx;
-
+		ret = p_hw_attach_all(pt, task);
 		if (ret)
 			break;
-		if (b_idx == 0) {
-			ret = last_err;
-			break;
-		}
+		pt->active = true;
 	}
-
-	if (ret)
-		p_hw_teardown_all_locked();
-
 	mutex_unlock(&p_hw_mutex);
-	vfree(targets);
-	p_task_put(seed);
-	kfree(req);
+	p_task_put(task);
 	return ret;
 }
 
 long p_h_hwbp_remove(unsigned long arg)
 {
-	(void)arg;
 	mutex_lock(&p_hw_mutex);
-	p_hw_teardown_all_locked();
+	p_hw_remove_all();
+	p_hw_tgid = 0;
 	mutex_unlock(&p_hw_mutex);
 	return 0;
 }
 
 long p_h_hwbp_get_config(unsigned long arg)
 {
-	struct p_bp_config *cfg;
+	struct p_bp_config cfg;
 	u32 i, n = 0;
-	int ret = 0;
 
-	cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
-	if (!cfg)
-		return -ENOMEM;
+	if (copy_from_user(&cfg, (void __user *)arg, sizeof(cfg)))
+		return -EFAULT;
+	memset(&cfg, 0, sizeof(cfg));
 
 	mutex_lock(&p_hw_mutex);
-	cfg->tgid = p_hw_tgid;
+	cfg.tgid = p_hw_tgid;
 	for (i = 0; i < P_BP_MAX_POINTS; i++) {
 		if (p_hw[i].active && n < P_BP_MAX_POINTS)
-			cfg->points[n++] = p_hw[i].cfg;
+			cfg.points[n++] = p_hw[i].cfg;
 	}
-	cfg->point_count = n;
+	cfg.point_count = n;
 	mutex_unlock(&p_hw_mutex);
 
-	p_hw_query_caps(&cfg->num_brps, &cfg->num_wrps);
+	cfg.num_brps = 4;
+	cfg.num_wrps = 2;
 
-	if (copy_to_user((void __user *)arg, cfg, sizeof(*cfg)))
-		ret = -EFAULT;
-
-	kfree(cfg);
-	return ret;
+	if (copy_to_user((void __user *)arg, &cfg, sizeof(cfg)))
+		return -EFAULT;
+	return 0;
 }
 
 long p_h_hwbp_get_records(unsigned long arg)
@@ -406,7 +430,7 @@ long p_h_hwbp_get_records(unsigned long arg)
 	struct p_hw_point *st;
 	struct p_bp_record *tmp = NULL;
 	unsigned long flags;
-	u32 n = 0, avail = 0;
+	u32 n = 0, avail;
 	int ret = 0;
 
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
@@ -421,13 +445,13 @@ long p_h_hwbp_get_records(unsigned long arg)
 		mutex_unlock(&p_hw_mutex);
 		return -ENOENT;
 	}
-
 	spin_lock_irqsave(&st->lock, flags);
-	if (req.start_index < st->count) {
+	if (req.start_index < st->count)
 		avail = st->count - req.start_index;
-		if (avail > req.capacity)
-			avail = req.capacity;
-	}
+	else
+		avail = 0;
+	if (avail > req.capacity)
+		avail = req.capacity;
 	spin_unlock_irqrestore(&st->lock, flags);
 
 	if (avail) {
@@ -437,15 +461,10 @@ long p_h_hwbp_get_records(unsigned long arg)
 			return -ENOMEM;
 		}
 		spin_lock_irqsave(&st->lock, flags);
-		if (req.start_index < st->count) {
-			u32 cur_avail = st->count - req.start_index;
-
-			n = (cur_avail < avail) ? cur_avail : avail;
-			if (n)
-				memcpy(tmp, &st->records[req.start_index],
-				       n * sizeof(struct p_bp_record));
-		}
+		memcpy(tmp, &st->records[req.start_index],
+		       avail * sizeof(struct p_bp_record));
 		spin_unlock_irqrestore(&st->lock, flags);
+		n = avail;
 	}
 	mutex_unlock(&p_hw_mutex);
 
@@ -454,8 +473,7 @@ long p_h_hwbp_get_records(unsigned long arg)
 		ret = -EFAULT;
 	if (tmp)
 		vfree(tmp);
-
-	req.count = ret ? 0 : n;
+	req.count = n;
 	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
 		ret = -EFAULT;
 	return ret;
@@ -466,6 +484,7 @@ long p_h_hwbp_set_record(unsigned long arg)
 	struct p_bp_set_record_req *req;
 	struct p_hw_point *st;
 	unsigned long flags;
+	int ret = 0;
 
 	req = vmalloc(sizeof(*req));
 	if (!req)
@@ -487,7 +506,6 @@ long p_h_hwbp_set_record(unsigned long arg)
 		vfree(req);
 		return -ENOENT;
 	}
-
 	spin_lock_irqsave(&st->lock, flags);
 	st->records[req->record_index] = req->record;
 	if (st->count <= req->record_index)
@@ -496,7 +514,7 @@ long p_h_hwbp_set_record(unsigned long arg)
 	mutex_unlock(&p_hw_mutex);
 
 	vfree(req);
-	return 0;
+	return ret;
 }
 
 long p_h_hwbp_clear_records(unsigned long arg)
@@ -524,14 +542,38 @@ long p_h_hwbp_clear_records(unsigned long arg)
 	return 0;
 }
 
+/* ------------------------------------------------------------------ */
 int p_hwbp_init(void)
 {
 	memset(p_hw, 0, sizeof(p_hw));
-	p_hw_tgid = 0;
+
+	memset(&p_kp_wakeup, 0, sizeof(p_kp_wakeup));
+	p_kp_wakeup.symbol_name = "wake_up_new_task";
+	p_kp_wakeup.pre_handler = p_hw_wakeup_pre;
+	p_hw_kp_wakeup_ok = register_kprobe(&p_kp_wakeup) == 0;
+
+	memset(&p_kp_exit, 0, sizeof(p_kp_exit));
+	p_kp_exit.symbol_name = "do_exit";
+	p_kp_exit.pre_handler = p_hw_exit_pre;
+	p_hw_kp_exit_ok = register_kprobe(&p_kp_exit) == 0;
+
+	memset(&p_kp_perf_exit, 0, sizeof(p_kp_perf_exit));
+	p_kp_perf_exit.symbol_name = "perf_event_exit_task";
+	p_kp_perf_exit.pre_handler = p_hw_perf_exit_pre;
+	p_hw_kp_perf_exit_ok = register_kprobe(&p_kp_perf_exit) == 0;
 	return 0;
 }
 
 void p_hwbp_exit(void)
 {
-	p_h_hwbp_remove(0);
+	if (p_hw_kp_wakeup_ok)
+		unregister_kprobe(&p_kp_wakeup);
+	if (p_hw_kp_exit_ok)
+		unregister_kprobe(&p_kp_exit);
+	if (p_hw_kp_perf_exit_ok)
+		unregister_kprobe(&p_kp_perf_exit);
+	mutex_lock(&p_hw_mutex);
+	p_hw_remove_all();
+	p_hw_tgid = 0;
+	mutex_unlock(&p_hw_mutex);
 }

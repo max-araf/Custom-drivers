@@ -149,10 +149,42 @@ struct p_bp_record {
 	__u32 syscallno_padding;
 	__u64 pstate;
 	__u64 x[30];                /* x0 .. x29 */
-	__u32 fpsr;
-	__u32 fpcr;
+	__u32 fpcr;                 /* offset 320: official record carries FPCR first */
+	__u32 fpsr;                 /* offset 324: official record carries FPSR second */
 	p_u128 q[32];
 };
+
+/*
+ * Breakpoint record mask layout (verified against the official 5.10.252
+ * module's record read/write routine):
+ *
+ *   2 bits per field, field N lives in mask[N >> 2] at bit (N & 3) * 2
+ *   opcode: 0 = none, 1 = read (live -> record), 2 = write (record -> live)
+ *
+ *   field  0      PC
+ *   field  1      (unused)
+ *   field  2      X30 / LR
+ *   field  3      SP
+ *   field  4      orig_x0        (read only on 4.19: no pt_regs field)
+ *   field  5      syscallno      (read only on 4.19: no pt_regs field)
+ *   field  6      PSTATE
+ *   field  7..36  X0 .. X29
+ *   field  37     FPCR
+ *   field  38     FPSR
+ *   field  39..70 Q0 .. Q31
+ */
+#define P_BP_MASK_FIELDS	71
+
+#define P_BP_MFIELD_PC		0
+#define P_BP_MFIELD_LR		2
+#define P_BP_MFIELD_SP		3
+#define P_BP_MFIELD_ORIG_X0	4
+#define P_BP_MFIELD_SYSCALLNO	5
+#define P_BP_MFIELD_PSTATE	6
+#define P_BP_MFIELD_X0		7
+#define P_BP_MFIELD_FPCR	37
+#define P_BP_MFIELD_FPSR	38
+#define P_BP_MFIELD_Q0		39
 
 struct p_bp_point {
 	__u64 address;

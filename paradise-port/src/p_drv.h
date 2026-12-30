@@ -24,30 +24,13 @@ struct task_struct *p_task_get(pid_t pid);
 void p_task_put(struct task_struct *t);
 
 /* ---- connection state -------------------------------------------- */
-struct p_gyro_pulse {
-	u64 sequence;
-	u32 status;
-	s32 error;
-	u32 type_mask;
-	float target_x;
-	float target_y;
-	float max_rate;
-	float applied_x;
-	float applied_y;
-	u64 deadline_ns;
-	u64 started_ns;
-};
-
+/*
+ * This handset has no gyroscope and the kernel is built with
+ * -mgeneral-regs-only: the gyro subsystem is compiled out and its ioctls
+ * are safe no-op stubs that only report -ENODEV.
+ */
 struct p_gyro_state {
-	spinlock_t lock;
 	u32 enable;
-	u32 type_mask;
-	float off_x;
-	float off_y;
-	u32 seq;
-	bool pulse_active;
-	struct p_gyro_pulse pulse;
-	struct hrtimer pulse_timer;
 };
 
 struct p_ipi_state {
@@ -198,8 +181,10 @@ int p_udp_init(void);
 void p_udp_exit(void);
 
 /* ---- shared bp record helpers ------------------------------------ */
-void p_record_from_regs(struct p_bp_record *rec, const struct pt_regs *regs,
-			u64 pc, u64 orig_x0, int syscallno);
+void p_record_fp_sync(void);
+void p_mask_set_all_read(struct p_bp_record *rec);
+void p_record_capture(struct p_bp_record *rec, const struct pt_regs *regs,
+		      u64 pc, int syscallno);
 void p_record_apply_mask(struct p_bp_record *rec, struct pt_regs *regs);
 int p_record_store(struct p_bp_record *table, u32 *count,
 		   const struct p_bp_record *rec);

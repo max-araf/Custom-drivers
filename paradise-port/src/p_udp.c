@@ -36,6 +36,7 @@
 static struct p_udp_state *p_udp_cur;
 static DEFINE_SPINLOCK(p_udp_global_lock);
 static struct kprobe p_udp_kp;
+static bool p_udp_kp_ok;
 
 typedef struct files_struct *(*p_get_files_t)(struct task_struct *);
 static p_get_files_t p_get_files_fn;
@@ -349,16 +350,21 @@ int p_udp_init(void)
 	p_put_files_fn = (void (*)(struct files_struct *))
 		p_klookup("put_files_struct");
 
-	memset(&p_udp_kp, 0, sizeof(p_udp_kp));
-	p_udp_kp.symbol_name = "udp_queue_rcv_skb";
-	p_udp_kp.pre_handler = p_udp_kprobe_pre;
-	if (register_kprobe(&p_udp_kp) < 0) {
-		p_udp_kp.symbol_name = "__udp_queue_rcv_skb";
-		if (register_kprobe(&p_udp_kp) < 0) {
-			p_udp_kp.symbol_name = "udpv6_queue_rcv_skb";
-			if (register_kprobe(&p_udp_kp) < 0) {
-				pr_warn(P_NAME ": udp hook unavailable\n");
-				return 0;
+	{
+		static const char *const syms[] = {
+			"udp_queue_rcv_skb",
+			"__udp_queue_rcv_skb",
+			"udpv6_queue_rcv_skb",
+		};
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(syms); i++) {
+			memset(&p_udp_kp, 0, sizeof(p_udp_kp));
+			p_udp_kp.symbol_name = syms[i];
+			p_udp_kp.pre_handler = p_udp_kprobe_pre;
+			if (register_kprobe(&p_udp_kp) == 0) {
+				p_udp_kp_ok = true;
+				break;
 			}
 		}
 	}
@@ -367,7 +373,10 @@ int p_udp_init(void)
 
 void p_udp_exit(void)
 {
-	unregister_kprobe(&p_udp_kp);
+	if (p_udp_kp_ok) {
+		unregister_kprobe(&p_udp_kp);
+		p_udp_kp_ok = false;
+	}
 }
 
 void p_udp_conn_stop(struct p_conn *c)

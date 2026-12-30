@@ -91,7 +91,7 @@ jobs:
           MK=(make -C "$PWD/kernel" O="$PWD/out" ARCH=arm64
               CC=clang LD=ld.lld LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++
               CROSS_COMPILE=aarch64-linux-gnu-
-              LOCALVERSION="-Darknight"
+              LOCALVERSION=""
               KCFLAGS=-mno-outline-atomics)
           "${MK[@]}" olddefconfig
           "${MK[@]}" -j"$(nproc)" modules_prepare

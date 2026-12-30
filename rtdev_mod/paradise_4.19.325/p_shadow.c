@@ -53,7 +53,8 @@ struct p_shadow_entry {
 	u32 orig_insn;
 };
 
-static DEFINE_MUTEX(p_shadow_mutex);
+static DEFINE_SPINLOCK(p_shadow_lock);
+static atomic_t p_shadow_count = ATOMIC_INIT(0);
 static struct p_shadow_entry p_shadow_tbl[P_SHADOW_MAX];
 
 #ifdef CONFIG_MMU_NOTIFIER
@@ -204,30 +205,30 @@ int p_shadow_copy(struct task_struct *task, unsigned long addr,
 	kunmap(page);
 	kunmap(shadow);
 
-	mutex_lock(&p_shadow_mutex);
-	for (i = 0; i < P_SHADOW_MAX; i++) {
-		if (!p_shadow_tbl[i].used) {
-			p_shadow_tbl[i].used = true;
-			p_shadow_tbl[i].mm = mm;
-			p_shadow_tbl[i].addr = addr;
-			p_shadow_tbl[i].orig = page;
-			p_shadow_tbl[i].shadow = shadow;
-			p_shadow_tbl[i].orig_insn = *orig_insn;
-			found = 1;
-			break;
+	{
+		unsigned long flags;
+		spin_lock_irqsave(&p_shadow_lock, flags);
+		for (i = 0; i < P_SHADOW_MAX; i++) {
+			if (!p_shadow_tbl[i].used) {
+				p_shadow_tbl[i].used = true;
+				p_shadow_tbl[i].mm = mm;
+				p_shadow_tbl[i].addr = addr;
+				p_shadow_tbl[i].orig = page;
+				p_shadow_tbl[i].shadow = shadow;
+				p_shadow_tbl[i].orig_insn = *orig_insn;
+				atomic_inc(&p_shadow_count);
+				found = 1;
+				break;
+			}
 		}
+		spin_unlock_irqrestore(&p_shadow_lock, flags);
 	}
-	mutex_unlock(&p_shadow_mutex);
-
-	mutex_lock(&p_shadow_mutex);
 	if (!found) {
-		mutex_unlock(&p_shadow_mutex);
 		__free_pages(shadow, 0);
 		put_page(page);
 		mmput(mm);
 		return -ENOSPC;
 	}
-	mutex_unlock(&p_shadow_mutex);
 	return 0;
 }
 
@@ -236,18 +237,23 @@ u32 p_shadow_read_insn(unsigned long addr)
 	int i;
 	u32 insn = 0;
 
-	mutex_lock(&p_shadow_mutex);
-	for (i = 0; i < P_SHADOW_MAX; i++) {
-		if (p_shadow_tbl[i].used &&
-		    (p_shadow_tbl[i].addr & PAGE_MASK) == (addr & PAGE_MASK)) {
-			unsigned long off = addr & ~PAGE_MASK;
-			void *k = kmap(p_shadow_tbl[i].shadow);
-			insn = *(u32 *)((u8 *)k + off);
-			kunmap(p_shadow_tbl[i].shadow);
-			break;
+	if (atomic_read(&p_shadow_count) == 0)
+		return 0;
+	{
+		unsigned long flags;
+		spin_lock_irqsave(&p_shadow_lock, flags);
+		for (i = 0; i < P_SHADOW_MAX; i++) {
+			if (p_shadow_tbl[i].used &&
+			    (p_shadow_tbl[i].addr & PAGE_MASK) == (addr & PAGE_MASK)) {
+				unsigned long off = addr & ~PAGE_MASK;
+				void *k = kmap_atomic(p_shadow_tbl[i].shadow);
+				insn = *(u32 *)((u8 *)k + off);
+				kunmap_atomic(k);
+				break;
+			}
 		}
+		spin_unlock_irqrestore(&p_shadow_lock, flags);
 	}
-	mutex_unlock(&p_shadow_mutex);
 	return insn;
 }
 
@@ -258,15 +264,20 @@ bool p_shadow_active_for(struct mm_struct *mm, unsigned long addr)
 
 	if (!mm || !(p_shadow_hook_mask & 1))
 		return false;
-	mutex_lock(&p_shadow_mutex);
-	for (i = 0; i < P_SHADOW_MAX; i++) {
-		if (p_shadow_tbl[i].used && p_shadow_tbl[i].mm == mm &&
-		    (p_shadow_tbl[i].addr & PAGE_MASK) == (addr & PAGE_MASK)) {
-			found = true;
-			break;
+	if (atomic_read(&p_shadow_count) == 0)
+		return false;
+	{
+		unsigned long flags;
+		spin_lock_irqsave(&p_shadow_lock, flags);
+		for (i = 0; i < P_SHADOW_MAX; i++) {
+			if (p_shadow_tbl[i].used && p_shadow_tbl[i].mm == mm &&
+			    (p_shadow_tbl[i].addr & PAGE_MASK) == (addr & PAGE_MASK)) {
+				found = true;
+				break;
+			}
 		}
+		spin_unlock_irqrestore(&p_shadow_lock, flags);
 	}
-	mutex_unlock(&p_shadow_mutex);
 	return found;
 }
 
@@ -275,20 +286,35 @@ bool p_shadow_active_for(struct mm_struct *mm, unsigned long addr)
 /* ------------------------------------------------------------------ */
 static void p_shadow_release_mm(struct mm_struct *mm)
 {
-	int i;
+	struct page *origs[P_SHADOW_MAX];
+	struct page *shadows[P_SHADOW_MAX];
+	unsigned long flags;
+	int i, n = 0;
 
-	mutex_lock(&p_shadow_mutex);
+	if (atomic_read(&p_shadow_count) == 0)
+		return;
+
+	spin_lock_irqsave(&p_shadow_lock, flags);
 	for (i = 0; i < P_SHADOW_MAX; i++) {
 		if (p_shadow_tbl[i].used && p_shadow_tbl[i].mm == mm) {
-			if (p_shadow_tbl[i].orig)
-				put_page(p_shadow_tbl[i].orig);
-			if (p_shadow_tbl[i].shadow)
-				__free_pages(p_shadow_tbl[i].shadow, 0);
+			origs[n] = p_shadow_tbl[i].orig;
+			shadows[n] = p_shadow_tbl[i].shadow;
 			p_shadow_tbl[i].used = false;
 			p_shadow_tbl[i].mm = NULL;
+			p_shadow_tbl[i].orig = NULL;
+			p_shadow_tbl[i].shadow = NULL;
+			atomic_dec(&p_shadow_count);
+			n++;
 		}
 	}
-	mutex_unlock(&p_shadow_mutex);
+	spin_unlock_irqrestore(&p_shadow_lock, flags);
+
+	for (i = 0; i < n; i++) {
+		if (origs[i])
+			put_page(origs[i]);
+		if (shadows[i])
+			__free_pages(shadows[i], 0);
+	}
 }
 
 static int p_wakeup_new_task_pre(struct kprobe *kp, struct pt_regs *regs)
@@ -404,19 +430,30 @@ void p_shadow_exit(void)
 	unregister_kprobe(&p_kp_mmput);
 	p_shadow_mmu_notifier_detach();
 
-	mutex_lock(&p_shadow_mutex);
 	{
-		int i;
+		struct page *origs[P_SHADOW_MAX];
+		struct page *shadows[P_SHADOW_MAX];
+		unsigned long flags;
+		int i, n = 0;
 
+		spin_lock_irqsave(&p_shadow_lock, flags);
 		for (i = 0; i < P_SHADOW_MAX; i++) {
 			if (p_shadow_tbl[i].used) {
-				if (p_shadow_tbl[i].orig)
-					put_page(p_shadow_tbl[i].orig);
-				if (p_shadow_tbl[i].shadow)
-					__free_pages(p_shadow_tbl[i].shadow, 0);
+				origs[n] = p_shadow_tbl[i].orig;
+				shadows[n] = p_shadow_tbl[i].shadow;
 				p_shadow_tbl[i].used = false;
+				p_shadow_tbl[i].mm = NULL;
+				atomic_dec(&p_shadow_count);
+				n++;
 			}
 		}
+		spin_unlock_irqrestore(&p_shadow_lock, flags);
+
+		for (i = 0; i < n; i++) {
+			if (origs[i])
+				put_page(origs[i]);
+			if (shadows[i])
+				__free_pages(shadows[i], 0);
+		}
 	}
-	mutex_unlock(&p_shadow_mutex);
 }

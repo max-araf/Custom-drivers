@@ -16,6 +16,7 @@
 #include <linux/spinlock.h>
 #include <linux/mutex.h>
 #include <asm/processor.h>
+#include <asm/fpsimd.h>
 
 #include "p_drv.h"
 
