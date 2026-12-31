@@ -7,6 +7,13 @@
  * execution in the target process, collecting register records, applying
  * per-record masks and (for ptebp) sampling object coordinates from the
  * live register state.
+ *
+ * Same two hard requirements as the HWBP engine:
+ *   - the overflow handler must finish each hit with p_bp_step_over(),
+ *     otherwise the hooked instruction re-faults forever and the process
+ *     freezes;
+ *   - teardown must drain in-flight handlers before vfree()ing the record
+ *     tables (atomic "users" gate).
  */
 #include <linux/kernel.h>
 #include <linux/sched.h>
@@ -19,48 +26,27 @@
 #include <linux/hw_breakpoint.h>
 #include <linux/perf_event.h>
 #include <linux/mutex.h>
+#include <linux/delay.h>
 #include <asm/processor.h>
 #include <asm/fpsimd.h>
 
 #include "p_drv.h"
 #include "p_engine.h"
 
-extern void p_hw_resolve_step_syms(void);
-extern void p_hw_step_over(struct pt_regs *regs, bool is_exec);
-
-static bool p_eng_scope_match(struct p_eng *e, struct p_bp_point *cfg)
+/* Attach-time scope filter.  For clonebp the "main thread" is the requested
+ * tid; for ptebp it is the thread-group leader. */
+static bool p_eng_want_thread(struct p_eng *e, const struct p_bp_point *cfg,
+			      struct task_struct *t)
 {
-	/* For clonebp the scope is relative to the selected tid; for ptebp it
-	 * is relative to the process main thread.
-	 */
-	pid_t cur_pid = current->pid;
-	pid_t cur_tgid = current->tgid;
-	int target = e->tgid;
-
-	if (e->is_clone) {
-		/* target is a tid: find its tgid via the group */
-		struct task_struct *t = p_task_get(target);
-		pid_t target_tgid = t ? t->tgid : target;
-
-		p_task_put(t);
-		switch (cfg->scope) {
-		case P_BP_MAIN_THREAD:
-			return cur_tgid == target_tgid;
-		case P_BP_OTHER_THREADS:
-			return cur_tgid == target_tgid && cur_pid != target;
-		case P_BP_ALL_THREADS:
-			return cur_tgid == target_tgid;
-		}
+	if ((t->flags & PF_EXITING) || !t->mm)
 		return false;
-	}
-
 	switch (cfg->scope) {
 	case P_BP_MAIN_THREAD:
-		return cur_tgid == target;
+		return e->is_clone ? (t->pid == e->tid) : (t->pid == t->tgid);
 	case P_BP_OTHER_THREADS:
-		return cur_tgid == target && cur_pid != target;
+		return t->pid != t->tgid;
 	case P_BP_ALL_THREADS:
-		return cur_tgid == target;
+		return true;
 	}
 	return false;
 }
@@ -131,42 +117,61 @@ static void p_eng_handler(struct perf_event *bp, struct perf_sample_data *data,
 	struct p_eng *e;
 	struct p_bp_record rec;
 	unsigned long flags;
+	u64 hit_count = 0;
 	u32 i;
 
 	if (!pt)
 		return;
-	e = pt->eng;
-	if (!e)
+	if (!atomic_inc_not_zero(&pt->users))
 		return;
 
-	if (!p_eng_scope_match(e, &pt->cfg))
+	e = pt->eng;
+	if (!e || !pt->records) {
+		p_bp_step_over(regs, true);
+		atomic_dec(&pt->users);
 		return;
+	}
+	/* Only the target process may take this hit. */
+	if (current->tgid != e->tgid) {
+		p_bp_step_over(regs, true);
+		atomic_dec(&pt->users);
+		return;
+	}
+
+	spin_lock_irqsave(&pt->lock, flags);
+	for (i = 0; i < pt->count; i++) {
+		if (pt->records[i].pc == regs->pc) {
+			pt->records[i].hit_count++;
+			hit_count = pt->records[i].hit_count;
+			if (p_record_touches_fp(&pt->records[i])) {
+				spin_unlock_irqrestore(&pt->lock, flags);
+				p_record_fp_sync();
+				spin_lock_irqsave(&pt->lock, flags);
+			}
+			p_record_apply_mask(&pt->records[i], regs);
+			goto sampled;
+		}
+	}
+	spin_unlock_irqrestore(&pt->lock, flags);
 
 	p_record_fp_sync();
 	p_record_capture(&rec, regs, regs->pc, -1);
+	p_mask_set_all_read(&rec);
+	hit_count = 1;
 
 	spin_lock_irqsave(&pt->lock, flags);
+	if (pt->count < P_BP_MAX_RECORDS)
+		pt->records[pt->count++] = rec;
 
-	for (i = 0; i < pt->count; i++) {
-		if (pt->records[i].pc == rec.pc) {
-			pt->records[i].hit_count++;
-			p_record_apply_mask(&pt->records[i], regs);
-			break;
-		}
-	}
-	if (i == pt->count && pt->count < P_BP_MAX_RECORDS) {
-		pt->records[pt->count] = rec;
-		pt->count++;
-	}
-
+sampled:
 	if (pt->coord_mode && pt->samples) {
 		struct p_ptebp_coord_sample s;
 
 		memset(&s, 0, sizeof(s));
 		pt->sample_seq++;
 		s.sequence = pt->sample_seq;
-		s.hit_count = rec.hit_count;
-		s.pc = rec.pc;
+		s.hit_count = hit_count;
+		s.pc = regs->pc;
 		p_eng_sample(pt, &s, regs);
 		if (pt->sample_count < P_PTEBP_MAX_COORD_SAMPLES) {
 			pt->samples[pt->sample_count++] = s;
@@ -179,7 +184,54 @@ static void p_eng_handler(struct perf_event *bp, struct perf_sample_data *data,
 	}
 
 	spin_unlock_irqrestore(&pt->lock, flags);
-	p_hw_step_over(regs, true);
+	/* Let the hooked instruction execute exactly once. */
+	p_bp_step_over(regs, true);
+	atomic_dec(&pt->users);
+}
+
+static void p_eng_teardown_point(struct p_eng_point *pt)
+{
+	unsigned long flags;
+	int i, j;
+
+	pt->active = false;
+	atomic_set(&pt->users, 0);
+
+	for (j = 0; j < P_ENG_MAX_SLOTS; j++) {
+		struct perf_event *perf;
+		struct task_struct *t;
+
+		spin_lock_irqsave(&pt->lock, flags);
+		perf = pt->perf[j];
+		t = pt->task[j];
+		pt->perf[j] = NULL;
+		pt->task[j] = NULL;
+		spin_unlock_irqrestore(&pt->lock, flags);
+
+		/* perf core frees the events of a task that is already exiting. */
+		if (perf && !(t && (t->flags & PF_EXITING)))
+			unregister_hw_breakpoint(perf);
+		if (t)
+			put_task_struct(t);
+	}
+	pt->nperf = 0;
+
+	for (i = 0; i < 1000 && atomic_read(&pt->users); i++)
+		msleep(1);
+
+	if (pt->records) {
+		vfree(pt->records);
+		pt->records = NULL;
+	}
+	if (pt->samples) {
+		vfree(pt->samples);
+		pt->samples = NULL;
+	}
+	pt->count = 0;
+	pt->sample_count = 0;
+	pt->sample_seq = 0;
+	pt->coord_mode = 0;
+	memset(&pt->cfg, 0, sizeof(pt->cfg));
 }
 
 void p_eng_setup(struct p_eng *e, bool is_clone)
@@ -189,13 +241,57 @@ void p_eng_setup(struct p_eng *e, bool is_clone)
 	mutex_init(&e->mtx);
 }
 
+static int p_eng_attach_threads(struct p_eng_point *pt, struct task_struct *leader)
+{
+	struct p_eng *e = pt->eng;
+	struct task_struct *batch[P_ENG_MAX_SLOTS];
+	struct perf_event_attr attr;
+	struct task_struct *t;
+	int n = 0, i, ok = 0;
+
+	rcu_read_lock();
+	for_each_thread(leader, t) {
+		if (n >= P_ENG_MAX_SLOTS)
+			break;
+		if (!p_eng_want_thread(e, &pt->cfg, t))
+			continue;
+		get_task_struct(t);
+		batch[n++] = t;
+	}
+	rcu_read_unlock();
+
+	for (i = 0; i < n; i++) {
+		struct perf_event *perf;
+
+		hw_breakpoint_init(&attr);
+		attr.bp_addr = pt->cfg.address;
+		attr.bp_len = 4;
+		attr.bp_type = HW_BREAKPOINT_X;
+		attr.disabled = 0;
+		attr.exclude_kernel = 1;
+		attr.exclude_hv = 1;
+		attr.pinned = 1;
+
+		perf = register_user_hw_breakpoint(&attr, p_eng_handler,
+						   pt, batch[i]);
+		if (IS_ERR(perf)) {
+			put_task_struct(batch[i]);
+			continue;
+		}
+		pt->perf[i] = perf;
+		pt->task[i] = batch[i];
+		pt->nperf++;
+		ok++;
+	}
+	return ok ? 0 : -ENOSPC;
+}
+
 long p_eng_set(struct p_eng *e, unsigned long arg)
 {
 	struct p_bp_set_req req;
-	const struct p_bp_point *pts;
 	struct task_struct *task;
 	u32 i;
-	int ret = 0;
+	int ret = 0, armed = 0;
 
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
@@ -206,56 +302,28 @@ long p_eng_set(struct p_eng *e, unsigned long arg)
 	if (!task)
 		return -ESRCH;
 
-	p_hw_resolve_step_syms();
 	mutex_lock(&e->mtx);
 
-	for (i = 0; i < P_BP_MAX_POINTS; i++) {
-		if (e->pts[i].perf) {
-			unregister_hw_breakpoint(e->pts[i].perf);
-			e->pts[i].perf = NULL;
-		}
-		if (e->pts[i].records) {
-			vfree(e->pts[i].records);
-			e->pts[i].records = NULL;
-		}
-		if (e->pts[i].samples) {
-			vfree(e->pts[i].samples);
-			e->pts[i].samples = NULL;
-		}
-		e->pts[i].active = false;
-		e->pts[i].count = 0;
-		e->pts[i].sample_count = 0;
-		e->pts[i].sample_seq = 0;
-		memset(&e->pts[i].cfg, 0, sizeof(e->pts[i].cfg));
-	}
-	e->tgid = req.tgid;
-
-	pts = req.points;
-	if (req.points[0].address < 0x10000ULL) {
-		const struct p_bp_config *cfg_req =
-			(const struct p_bp_config *)&req;
-		if (cfg_req->points[0].address >= 0x10000ULL)
-			pts = cfg_req->points;
-	}
+	for (i = 0; i < P_BP_MAX_POINTS; i++)
+		p_eng_teardown_point(&e->pts[i]);
+	e->tgid = task->tgid;
+	e->tid = req.tgid;
 
 	for (i = 0; i < req.point_count; i++) {
-		struct p_bp_point pt_local = pts[i];
-		struct p_bp_point *pt = &pt_local;
-		struct perf_event_attr attr;
+		struct p_bp_point *pc = &req.points[i];
+		struct p_eng_point *pt = &e->pts[i];
 
-		if (pt->type == P_BP_EXECUTE)
-			pt->length = 4;
-		if (!pt->address || (pt->address & 3) || pt->type != P_BP_EXECUTE ||
-		    pt->length != 4 || pt->scope > P_BP_ALL_THREADS) {
+		if (!pc->address || (pc->address & 3) || pc->type != P_BP_EXECUTE ||
+		    pc->length != 4 || pc->scope > P_BP_ALL_THREADS) {
 			ret = -EINVAL;
 			break;
 		}
-		if (e->is_clone && pt->reserved) {
+		if (e->is_clone && pc->reserved) {
 			ret = -EINVAL;
 			break;
 		}
 		if (!e->is_clone &&
-		    (pt->reserved & ~(P_PTEBP_COORD_X0_Q0_Q1_Q2 |
+		    (pc->reserved & ~(P_PTEBP_COORD_X0_Q0_Q1_Q2 |
 				      P_PTEBP_COORD_X20_XY_X8_Z_X9 |
 				      P_PTEBP_COORD_X19_XY_X9_Z_X8 |
 				      P_PTEBP_COORD_X19_Q0_Q1_Q2 |
@@ -264,51 +332,44 @@ long p_eng_set(struct p_eng *e, unsigned long arg)
 			break;
 		}
 
-		e->pts[i].records = vzalloc(P_BP_MAX_RECORDS *
-					    sizeof(struct p_bp_record));
-		if (!e->pts[i].records) {
+		pt->records = vzalloc(P_BP_MAX_RECORDS *
+				      sizeof(struct p_bp_record));
+		if (!pt->records) {
 			ret = -ENOMEM;
 			break;
 		}
-		if (!e->is_clone && pt->reserved) {
-			e->pts[i].samples = vzalloc(
-				P_PTEBP_MAX_COORD_SAMPLES *
-				sizeof(struct p_ptebp_coord_sample));
-			if (!e->pts[i].samples) {
-				vfree(e->pts[i].records);
-				e->pts[i].records = NULL;
+		if (!e->is_clone && pc->reserved) {
+			pt->samples = vzalloc(P_PTEBP_MAX_COORD_SAMPLES *
+					      sizeof(struct p_ptebp_coord_sample));
+			if (!pt->samples) {
+				vfree(pt->records);
+				pt->records = NULL;
 				ret = -ENOMEM;
 				break;
 			}
-			e->pts[i].coord_mode = pt->reserved;
+			pt->coord_mode = pc->reserved;
 		}
-		spin_lock_init(&e->pts[i].lock);
-		e->pts[i].eng = e;
-		e->pts[i].cfg = *pt;
-		e->pts[i].count = 0;
+		spin_lock_init(&pt->lock);
+		pt->eng = e;
+		pt->cfg = *pc;
+		pt->count = 0;
+		pt->nperf = 0;
+		atomic_set(&pt->users, 1);
+		pt->active = true;
 
-		hw_breakpoint_init(&attr);
-		attr.bp_addr = pt->address;
-		attr.bp_len = 4;
-		attr.bp_type = HW_BREAKPOINT_X;
-		attr.disabled = 0;
-		attr.exclude_kernel = 1;
-		attr.exclude_hv = 1;
-
-		e->pts[i].perf = register_user_hw_breakpoint(&attr,
-							     p_eng_handler,
-							     &e->pts[i], task);
-		if (IS_ERR(e->pts[i].perf)) {
-			ret = PTR_ERR(e->pts[i].perf);
-			e->pts[i].perf = NULL;
-			break;
+		ret = p_eng_attach_threads(pt, task);
+		if (ret) {
+			p_eng_teardown_point(pt);
+			continue;
 		}
-		e->pts[i].active = true;
+		armed++;
 	}
 
 	mutex_unlock(&e->mtx);
 	p_task_put(task);
-	return ret;
+	if (!armed && !ret)
+		ret = -ENOSPC;
+	return armed ? 0 : ret;
 }
 
 long p_eng_remove(struct p_eng *e, unsigned long arg)
@@ -316,24 +377,10 @@ long p_eng_remove(struct p_eng *e, unsigned long arg)
 	u32 i;
 
 	mutex_lock(&e->mtx);
-	for (i = 0; i < P_BP_MAX_POINTS; i++) {
-		if (e->pts[i].perf) {
-			unregister_hw_breakpoint(e->pts[i].perf);
-			e->pts[i].perf = NULL;
-		}
-		if (e->pts[i].records) {
-			vfree(e->pts[i].records);
-			e->pts[i].records = NULL;
-		}
-		if (e->pts[i].samples) {
-			vfree(e->pts[i].samples);
-			e->pts[i].samples = NULL;
-		}
-		e->pts[i].active = false;
-		e->pts[i].count = 0;
-		e->pts[i].sample_count = 0;
-		memset(&e->pts[i].cfg, 0, sizeof(e->pts[i].cfg));
-	}
+	for (i = 0; i < P_BP_MAX_POINTS; i++)
+		p_eng_teardown_point(&e->pts[i]);
+	e->tgid = 0;
+	e->tid = 0;
 	mutex_unlock(&e->mtx);
 	return 0;
 }
@@ -348,7 +395,7 @@ long p_eng_get_config(struct p_eng *e, unsigned long arg)
 	memset(&cfg, 0, sizeof(cfg));
 
 	mutex_lock(&e->mtx);
-	cfg.tgid = e->tgid;
+	cfg.tgid = e->tid;
 	for (i = 0; i < P_BP_MAX_POINTS; i++) {
 		if (e->pts[i].active && n < P_BP_MAX_POINTS)
 			cfg.points[n++] = e->pts[i].cfg;

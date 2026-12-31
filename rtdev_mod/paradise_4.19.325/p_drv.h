@@ -182,9 +182,20 @@ void p_udp_exit(void);
 
 /* ---- shared bp record helpers ------------------------------------ */
 void p_record_fp_sync(void);
+bool p_record_touches_fp(const struct p_bp_record *rec);
 void p_mask_set_all_read(struct p_bp_record *rec);
 void p_record_capture(struct p_bp_record *rec, const struct pt_regs *regs,
 		      u64 pc, int syscallno);
+
+/*
+ * Finish an ARM64 hardware breakpoint/watchpoint hit so the faulting
+ * instruction executes exactly once: disables the EL0 debug registers for
+ * this thread and arms PSTATE.SS.  arch/arm64's single-step handler then
+ * re-arms them through reinstall_suspended_bps() and delivers no signal.
+ * Needed because arm64's breakpoint_handler() only steps over events that
+ * use the *default* perf overflow handler; ours is custom.
+ */
+void p_bp_step_over(struct pt_regs *regs, bool is_exec);
 void p_record_apply_mask(struct p_bp_record *rec, struct pt_regs *regs);
 int p_record_store(struct p_bp_record *table, u32 *count,
 		   const struct p_bp_record *rec);

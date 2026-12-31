@@ -20,6 +20,9 @@
 #include <linux/thread_info.h>
 #include <asm/fpsimd.h>
 #include <asm/neon.h>
+#include <asm/barrier.h>
+#include <asm/ptrace.h>
+#include <asm/processor.h>
 
 #include "p_drv.h"
 
@@ -482,6 +485,120 @@ void p_record_fp_sync(void)
 	kernel_neon_end();
 }
 
+/* True when the mask reads or writes any FP/SIMD field. */
+bool p_record_touches_fp(const struct p_bp_record *rec)
+{
+	int f;
+
+	for (f = P_BP_MFIELD_FPCR; f < P_BP_MASK_FIELDS; f++)
+		if (p_mask_get(rec->mask, f))
+			return true;
+	return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* ARM64 hardware breakpoint / watchpoint step-over                    */
+/* ------------------------------------------------------------------ */
+/*
+ * arch/arm64's breakpoint_handler() only arms the single-step machinery
+ * when the perf event uses the *default* overflow handler.  A custom one
+ * (ours) returns to userspace at the same instruction with the breakpoint
+ * still enabled, so the CPU takes the very same debug exception again and
+ * again: the thread never advances.  That is the game freeze.
+ *
+ * Mirror what the kernel does for itself (arch/arm64/kernel/hw_breakpoint.c):
+ *   1. flag bps_disabled / wps_disabled on the current thread,
+ *   2. clear the enable bit of the EL0 breakpoint/watchpoint control regs,
+ *   3. set TIF_SINGLESTEP and PSTATE.SS for the return to userspace.
+ * The single-step exception that follows runs reinstall_suspended_bps(),
+ * which re-arms the EL0 debug registers from perf's per-CPU slot table and
+ * clears TIF_SINGLESTEP - so no SIGTRAP is ever delivered to the game.
+ */
+#define P_SPSR_SS		(1UL << 21)	/* DBG_SPSR_SS */
+#define P_DBG_BCR_MAX		4
+#define P_DBG_WCR_MAX		2
+
+/* Number of implemented debug registers from ID_AA64DFR0_EL1 (clamped). */
+static u32 p_dbg_reg_count(u32 shift, u32 max)
+{
+	u64 v;
+	u32 n;
+
+	asm volatile("mrs %0, id_aa64dfr0_el1" : "=r"(v));
+	n = (u32)((v >> shift) & 0xf) + 1;
+	return n > max ? max : n;
+}
+
+static void p_dbg_clear_bcr(void)
+{
+	u64 v;
+	u32 n = p_dbg_reg_count(12, P_DBG_BCR_MAX);	/* BRPs[15:12] */
+
+	if (n > 0) {
+		asm volatile("mrs %0, dbgbcr0_el1" : "=r"(v));
+		asm volatile("msr dbgbcr0_el1, %0" :: "r"(v & ~1UL));
+	}
+	if (n > 1) {
+		asm volatile("mrs %0, dbgbcr1_el1" : "=r"(v));
+		asm volatile("msr dbgbcr1_el1, %0" :: "r"(v & ~1UL));
+	}
+	if (n > 2) {
+		asm volatile("mrs %0, dbgbcr2_el1" : "=r"(v));
+		asm volatile("msr dbgbcr2_el1, %0" :: "r"(v & ~1UL));
+	}
+	if (n > 3) {
+		asm volatile("mrs %0, dbgbcr3_el1" : "=r"(v));
+		asm volatile("msr dbgbcr3_el1, %0" :: "r"(v & ~1UL));
+	}
+}
+
+static void p_dbg_clear_wcr(void)
+{
+	u64 v;
+	u32 n = p_dbg_reg_count(20, P_DBG_WCR_MAX);	/* WRPs[23:20] */
+
+	if (n > 0) {
+		asm volatile("mrs %0, dbgwcr0_el1" : "=r"(v));
+		asm volatile("msr dbgwcr0_el1, %0" :: "r"(v & ~1UL));
+	}
+	if (n > 1) {
+		asm volatile("mrs %0, dbgwcr1_el1" : "=r"(v));
+		asm volatile("msr dbgwcr1_el1, %0" :: "r"(v & ~1UL));
+	}
+}
+
+void p_bp_step_over(struct pt_regs *regs, bool is_exec)
+{
+	struct debug_info *d = &current->thread.debug;
+	bool stepping;
+
+	if (!user_mode(regs))
+		return;
+
+	/* Another breakpoint of the same exception already armed the step. */
+	if (d->bps_disabled || d->wps_disabled)
+		return;
+
+	stepping = test_thread_flag(TIF_SINGLESTEP);
+	if (stepping)
+		/* A debugger owns the step state: let the kernel deliver it. */
+		d->suspended_step = 1;
+
+	if (is_exec) {
+		d->bps_disabled = 1;
+		p_dbg_clear_bcr();
+	} else {
+		d->wps_disabled = 1;
+		p_dbg_clear_wcr();
+	}
+
+	if (!stepping) {
+		set_thread_flag(TIF_SINGLESTEP);
+		regs->pstate |= P_SPSR_SS;
+		isb();
+	}
+}
+
 static void p_field_store(struct p_bp_record *rec, struct pt_regs *regs,
 			  struct user_fpsimd_state *fp, int f)
 {
@@ -528,10 +645,6 @@ static void p_field_apply(struct p_bp_record *rec, struct pt_regs *regs,
 	else if (f >= P_BP_MFIELD_Q0 && f < P_BP_MASK_FIELDS)
 		memcpy(&fp->vregs[f - P_BP_MFIELD_Q0],
 		       &rec->q[f - P_BP_MFIELD_Q0], 16);
-	if (f >= P_BP_MFIELD_FPCR && f < P_BP_MASK_FIELDS) {
-		current->thread.fpsimd_cpu = NR_CPUS;
-		set_thread_flag(TIF_FOREIGN_FPSTATE);
-	}
 	/* orig_x0 / syscallno have no pt_regs storage on 4.19: writes ignored */
 }
 

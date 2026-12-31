@@ -75,7 +75,7 @@ static int p_udp_kprobe_pre(struct kprobe *kp, struct pt_regs *regs)
 	struct sock *sk = (struct sock *)regs->regs[0];
 	struct sk_buff *skb = (struct sk_buff *)regs->regs[1];
 	struct p_udp_state *st;
-	struct p_udp_packet pkt;
+	struct p_udp_packet *pkt;
 	u8 hdr[8];
 	u32 len, payload_len, copy_len;
 	struct udphdr *uh;
@@ -109,34 +109,41 @@ static int p_udp_kprobe_pre(struct kprobe *kp, struct pt_regs *regs)
 	if (payload_len < st->min_payload)
 		return 0;
 
-	memset(&pkt, 0, sizeof(pkt));
-	pkt.src_port = ntohs(uh->source);
-	pkt.dst_port = ntohs(uh->dest);
-	pkt.sock_uid = sk->sk_uid.val;
+	/* 2 KB packet: heap, not stack (kprobe context has a tight budget). */
+	pkt = kmalloc(sizeof(*pkt), GFP_ATOMIC);
+	if (!pkt)
+		return 0;
+	memset(pkt, 0, sizeof(*pkt));
+	pkt->src_port = ntohs(uh->source);
+	pkt->dst_port = ntohs(uh->dest);
+	pkt->sock_uid = sk->sk_uid.val;
 
 	if (skb->protocol == htons(ETH_P_IP)) {
 		struct iphdr *iph = ip_hdr(skb);
 
-		pkt.src_ip = iph->saddr;
-		pkt.dst_ip = iph->daddr;
+		pkt->src_ip = iph->saddr;
+		pkt->dst_ip = iph->daddr;
 	}
-	pkt.src_ip = ntohl(pkt.src_ip);
-	pkt.dst_ip = ntohl(pkt.dst_ip);
+	pkt->src_ip = ntohl(pkt->src_ip);
+	pkt->dst_ip = ntohl(pkt->dst_ip);
 
 	copy_len = payload_len;
 	if (copy_len > st->max_payload) {
 		copy_len = st->max_payload;
-		pkt.flags |= P_UDP_F_TRUNC;
+		pkt->flags |= P_UDP_F_TRUNC;
 	}
 	if (copy_len > P_UDP_MAX_PAYLOAD)
 		copy_len = P_UDP_MAX_PAYLOAD;
 
-	if (skb_copy_bits(skb, sizeof(struct udphdr), pkt.payload,
-			  copy_len) < 0)
+	if (skb_copy_bits(skb, sizeof(struct udphdr), pkt->payload,
+			  copy_len) < 0) {
+		kfree(pkt);
 		return 0;
-	pkt.payload_len = copy_len;
+	}
+	pkt->payload_len = copy_len;
 
-	p_udp_push(st, &pkt);
+	p_udp_push(st, pkt);
+	kfree(pkt);
 	return 0;
 }
 

@@ -2,16 +2,33 @@
 /*
  * paradise — hardware breakpoint engine (4.19.325 ARM64)
  *
- * Every configured point is installed on *all* matching threads of the
- * target process group (scope: main thread / other threads / all threads)
- * using register_user_hw_breakpoint()/unregister_hw_breakpoint().
- * Threads created after the point was armed are picked up through a kprobe
- * on wake_up_new_task(); exiting threads are dropped via kprobes on
- * do_exit()/perf_event_exit_task().
+ * Points are installed with the per-task perf hardware-breakpoint backend on
+ * exactly the threads the request asks for:
  *
- * The overflow handler snapshots the full register file (X0-X30, SP, PC,
- * PSTATE, FPCR/FPSR, Q0-Q31) and applies the record mask in both directions
- * so a record can read and rewrite any register, including the SIMD one.
+ *   P_BP_MAIN_THREAD   -> the thread-group leader only (UnityMain)
+ *   P_BP_OTHER_THREADS -> every other thread of the process
+ *   P_BP_ALL_THREADS   -> all threads of the process
+ *
+ * Scope is honoured at attach time, so a scope=0 request arms one thread
+ * instead of stamping the breakpoint onto every thread of the process.
+ * That was the cause of the FPS collapse (6 points x 100+ threads = 600+
+ * perf events, reprogrammed on every context switch) and of the breakpoints
+ * being visible to anti-cheat threads.
+ *
+ * Threads created later are picked up from a kprobe on wake_up_new_task();
+ * exiting threads are released from a kprobe on do_exit() and on
+ * perf_event_exit_task() (the perf core frees their events itself).
+ *
+ * Every hit is finished with p_bp_step_over(): arm64's breakpoint handler
+ * only chooses to single-step events that use the default perf overflow
+ * handler, so a module with a custom handler must do it itself.  Without
+ * this the same instruction re-faults forever, which is what freezes the
+ * game / crashes it to a black screen.
+ *
+ * Safety against teardown: every point carries an atomic "users" gate that
+ * the overflow handler takes with atomic_inc_not_zero().  Tear-down closes
+ * the gate, unregisters the perf events, waits for in-flight handlers to
+ * drain and only then vfree()s the record table.
  */
 #include <linux/kernel.h>
 #include <linux/sched.h>
@@ -27,10 +44,17 @@
 #include <linux/workqueue.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/perf_event.h>
+#include <linux/delay.h>
 
 #include "p_drv.h"
 
-#define P_HW_MAX_SLOTS	512
+#define P_HW_MAX_SLOTS		512
+/* Safety net: if a main-thread execute point never fires, extend it to the
+ * other threads of the process - but only to a small, bounded set, never to
+ * the whole 100+ thread process. */
+#define P_HW_PROMOTE_CAP	24
+#define P_HW_PROMOTE_TRIES	3
+#define P_HW_PROMOTE_DELAY_MS	500
 
 struct p_hw_slot {
 	struct perf_event *perf;
@@ -39,6 +63,9 @@ struct p_hw_slot {
 
 struct p_hw_point {
 	bool active;
+	bool promoted;
+	atomic_t users;		/* overflow handlers in flight */
+	atomic_t hits;		/* total overflow hits */
 	struct p_bp_point cfg;
 	struct p_hw_slot slots[P_HW_MAX_SLOTS];
 	struct p_bp_record *records;
@@ -50,6 +77,8 @@ static struct p_hw_point p_hw[P_BP_MAX_POINTS];
 static DEFINE_MUTEX(p_hw_mutex);
 static DEFINE_SPINLOCK(p_hw_slot_lock);
 static int p_hw_tgid;
+static unsigned int p_hw_promote_tries;
+static struct delayed_work p_hw_promote_work;
 
 static struct kprobe p_kp_wakeup;
 static struct kprobe p_kp_exit;
@@ -61,105 +90,6 @@ static bool p_hw_kp_perf_exit_ok;
 /* ------------------------------------------------------------------ */
 /* breakpoint handler                                                  */
 /* ------------------------------------------------------------------ */
-
-#include <asm/debug-monitors.h>
-#include <asm/hw_breakpoint.h>
-#include <asm/sysreg.h>
-
-#define P_DIS_EL0_REG(reg) do { \
-u64 __v = read_sysreg(reg); \
-if ((__v & 1ULL) && (((__v >> 1) & 3ULL) == 2ULL)) \
-write_sysreg(__v & ~1ULL, reg); \
-} while (0)
-
-void p_hw_resolve_step_syms(void);
-void p_hw_step_over(struct pt_regs *regs, bool is_exec);
-
-void p_hw_resolve_step_syms(void)
-{
-}
-
-static void p_disable_el0_bcr(void)
-{
-int i, n = ((read_sysreg(id_aa64dfr0_el1) >> 12) & 0xf) + 1;
-
-for (i = 0; i < n; i++) {
-switch (i) {
-case 0:  P_DIS_EL0_REG(dbgbcr0_el1);  break;
-case 1:  P_DIS_EL0_REG(dbgbcr1_el1);  break;
-case 2:  P_DIS_EL0_REG(dbgbcr2_el1);  break;
-case 3:  P_DIS_EL0_REG(dbgbcr3_el1);  break;
-case 4:  P_DIS_EL0_REG(dbgbcr4_el1);  break;
-case 5:  P_DIS_EL0_REG(dbgbcr5_el1);  break;
-case 6:  P_DIS_EL0_REG(dbgbcr6_el1);  break;
-case 7:  P_DIS_EL0_REG(dbgbcr7_el1);  break;
-case 8:  P_DIS_EL0_REG(dbgbcr8_el1);  break;
-case 9:  P_DIS_EL0_REG(dbgbcr9_el1);  break;
-case 10: P_DIS_EL0_REG(dbgbcr10_el1); break;
-case 11: P_DIS_EL0_REG(dbgbcr11_el1); break;
-case 12: P_DIS_EL0_REG(dbgbcr12_el1); break;
-case 13: P_DIS_EL0_REG(dbgbcr13_el1); break;
-case 14: P_DIS_EL0_REG(dbgbcr14_el1); break;
-case 15: P_DIS_EL0_REG(dbgbcr15_el1); break;
-}
-}
-isb();
-}
-
-static void p_disable_el0_wcr(void)
-{
-int i, n = ((read_sysreg(id_aa64dfr0_el1) >> 20) & 0xf) + 1;
-
-for (i = 0; i < n; i++) {
-switch (i) {
-case 0:  P_DIS_EL0_REG(dbgwcr0_el1);  break;
-case 1:  P_DIS_EL0_REG(dbgwcr1_el1);  break;
-case 2:  P_DIS_EL0_REG(dbgwcr2_el1);  break;
-case 3:  P_DIS_EL0_REG(dbgwcr3_el1);  break;
-case 4:  P_DIS_EL0_REG(dbgwcr4_el1);  break;
-case 5:  P_DIS_EL0_REG(dbgwcr5_el1);  break;
-case 6:  P_DIS_EL0_REG(dbgwcr6_el1);  break;
-case 7:  P_DIS_EL0_REG(dbgwcr7_el1);  break;
-case 8:  P_DIS_EL0_REG(dbgwcr8_el1);  break;
-case 9:  P_DIS_EL0_REG(dbgwcr9_el1);  break;
-case 10: P_DIS_EL0_REG(dbgwcr10_el1); break;
-case 11: P_DIS_EL0_REG(dbgwcr11_el1); break;
-case 12: P_DIS_EL0_REG(dbgwcr12_el1); break;
-case 13: P_DIS_EL0_REG(dbgwcr13_el1); break;
-case 14: P_DIS_EL0_REG(dbgwcr14_el1); break;
-case 15: P_DIS_EL0_REG(dbgwcr15_el1); break;
-}
-}
-isb();
-}
-
-void p_hw_step_over(struct pt_regs *regs, bool is_exec)
-{
-struct debug_info *di;
-
-if (!regs || !user_mode(regs))
-return;
-
-di = &current->thread.debug;
-if (is_exec) {
-di->bps_disabled = 1;
-p_disable_el0_bcr();
-if (di->wps_disabled)
-return;
-} else {
-di->wps_disabled = 1;
-p_disable_el0_wcr();
-if (di->bps_disabled)
-return;
-}
-
-if (test_thread_flag(TIF_SINGLESTEP)) {
-di->suspended_step = 1;
-} else if (!test_and_set_thread_flag(TIF_SINGLESTEP)) {
-regs->pstate |= DBG_SPSR_SS;
-}
-}
-
 static void p_hw_handler(struct perf_event *bp, struct perf_sample_data *data,
 			 struct pt_regs *regs)
 {
@@ -170,28 +100,43 @@ static void p_hw_handler(struct perf_event *bp, struct perf_sample_data *data,
 
 	if (!st)
 		return;
+	/* Teardown in progress (or done): never touch this point again. */
+	if (!atomic_inc_not_zero(&st->users))
+		return;
 
-	/* refresh thread.uw.fpsimd_state so Q0-Q31 are the live values */
-	p_record_fp_sync();
-	p_record_capture(&rec, regs, regs->pc, -1);
+	atomic_inc(&st->hits);
 
+	/* Fast path: the PC is already known, no register snapshot needed. */
 	spin_lock_irqsave(&st->lock, flags);
 	for (i = 0; i < st->count; i++) {
-		if (st->records[i].pc == rec.pc) {
+		if (st->records[i].pc == regs->pc) {
 			st->records[i].hit_count++;
+			if (p_record_touches_fp(&st->records[i])) {
+				spin_unlock_irqrestore(&st->lock, flags);
+				p_record_fp_sync();
+				spin_lock_irqsave(&st->lock, flags);
+			}
 			p_record_apply_mask(&st->records[i], regs);
 			spin_unlock_irqrestore(&st->lock, flags);
-			goto out_step;
+			goto step;
 		}
 	}
-	if (st->count < P_BP_MAX_RECORDS) {
-		p_mask_set_all_read(&rec);
-		st->records[st->count] = rec;
-		st->count++;
-	}
 	spin_unlock_irqrestore(&st->lock, flags);
-out_step:
-	p_hw_step_over(regs, st->cfg.type == P_BP_EXECUTE);
+
+	/* First hit at this PC: snapshot the full register file. */
+	p_record_fp_sync();
+	p_record_capture(&rec, regs, regs->pc, -1);
+	p_mask_set_all_read(&rec);
+
+	spin_lock_irqsave(&st->lock, flags);
+	if (st->count < P_BP_MAX_RECORDS)
+		st->records[st->count++] = rec;
+	spin_unlock_irqrestore(&st->lock, flags);
+
+step:
+	/* Let the faulting instruction run exactly once. */
+	p_bp_step_over(regs, st->cfg.type == P_BP_EXECUTE);
+	atomic_dec(&st->users);
 }
 
 /* ------------------------------------------------------------------ */
@@ -213,12 +158,22 @@ static int p_bp_type_to_hw(u32 type)
 	}
 }
 
-static bool p_hw_scope_match(const struct p_bp_point *cfg,
-			     struct task_struct *t)
+static bool p_hw_task_ok(struct task_struct *t)
 {
-	switch (cfg->scope) {
-	case P_BP_MAIN_THREAD:
+	if (t->flags & PF_EXITING)
+		return false;
+	if (!t->mm)			/* kernel thread */
+		return false;
+	return true;
+}
+
+static bool p_hw_want_thread(const struct p_hw_point *pt, struct task_struct *t)
+{
+	if (pt->promoted)
 		return true;
+	switch (pt->cfg.scope) {
+	case P_BP_MAIN_THREAD:
+		return t->pid == t->tgid;
 	case P_BP_OTHER_THREADS:
 		return t->pid != t->tgid;
 	case P_BP_ALL_THREADS:
@@ -227,7 +182,7 @@ static bool p_hw_scope_match(const struct p_bp_point *cfg,
 	return false;
 }
 
-static int p_hw_attach_task(struct p_hw_point *pt, struct task_struct *t)
+static int p_hw_attach_one(struct p_hw_point *pt, struct task_struct *t)
 {
 	struct perf_event_attr attr;
 	struct perf_event *perf;
@@ -240,17 +195,19 @@ static int p_hw_attach_task(struct p_hw_point *pt, struct task_struct *t)
 
 	hw_breakpoint_init(&attr);
 	attr.bp_addr = pt->cfg.address;
-	attr.bp_len = (hwtype == HW_BREAKPOINT_X) ? HW_BREAKPOINT_LEN_4 : pt->cfg.length;
+	attr.bp_len = pt->cfg.length;
 	attr.bp_type = hwtype;
 	attr.disabled = 0;
 	attr.exclude_kernel = 1;
 	attr.exclude_hv = 1;
 	attr.pinned = 1;
 
+	/* All attach paths hold p_hw_mutex, so slot search + store is serialized. */
 	perf = register_user_hw_breakpoint(&attr, p_hw_handler, pt, t);
 	if (IS_ERR(perf))
 		return PTR_ERR(perf);
 
+	get_task_struct(t);
 	spin_lock_irqsave(&p_hw_slot_lock, flags);
 	for (i = 0; i < P_HW_MAX_SLOTS; i++) {
 		if (!pt->slots[i].perf && !pt->slots[i].task) {
@@ -258,46 +215,52 @@ static int p_hw_attach_task(struct p_hw_point *pt, struct task_struct *t)
 			break;
 		}
 	}
+	if (free_idx >= 0) {
+		pt->slots[free_idx].perf = perf;
+		pt->slots[free_idx].task = t;
+	}
+	spin_unlock_irqrestore(&p_hw_slot_lock, flags);
+
 	if (free_idx < 0) {
-		spin_unlock_irqrestore(&p_hw_slot_lock, flags);
+		put_task_struct(t);
 		unregister_hw_breakpoint(perf);
 		return -ENOSPC;
 	}
-	get_task_struct(t);
-	pt->slots[free_idx].perf = perf;
-	pt->slots[free_idx].task = t;
-	spin_unlock_irqrestore(&p_hw_slot_lock, flags);
 	return 0;
 }
 
-static int p_hw_attach_all(struct p_hw_point *pt, struct task_struct *leader)
+static int p_hw_attach_threads(struct p_hw_point *pt, struct task_struct *leader,
+			       int max_threads, bool skip_leader)
 {
 	struct task_struct **batch;
 	struct task_struct *t;
 	int n = 0, i, ret = 0, ok = 0;
 
-	batch = kmalloc_array(P_HW_MAX_SLOTS, sizeof(*batch), GFP_KERNEL);
+	if (max_threads > P_HW_MAX_SLOTS)
+		max_threads = P_HW_MAX_SLOTS;
+
+	/* Heap, not stack: 512 pointers would blow the 2K frame budget. */
+	batch = kcalloc(max_threads, sizeof(*batch), GFP_KERNEL);
 	if (!batch)
 		return -ENOMEM;
 
 	rcu_read_lock();
 	for_each_thread(leader, t) {
-		if (n >= P_HW_MAX_SLOTS)
+		if (n >= max_threads)
 			break;
-		if (!p_hw_scope_match(&pt->cfg, t))
+		if (skip_leader && t->pid == t->tgid)
+			continue;
+		if (!p_hw_task_ok(t))
+			continue;
+		if (!p_hw_want_thread(pt, t))
 			continue;
 		get_task_struct(t);
 		batch[n++] = t;
 	}
 	rcu_read_unlock();
 
-	if (n == 0) {
-		kfree(batch);
-		return -ESRCH;
-	}
-
 	for (i = 0; i < n; i++) {
-		int r = p_hw_attach_task(pt, batch[i]);
+		int r = p_hw_attach_one(pt, batch[i]);
 
 		if (r) {
 			if (!ret)
@@ -308,6 +271,7 @@ static int p_hw_attach_all(struct p_hw_point *pt, struct task_struct *leader)
 		put_task_struct(batch[i]);
 	}
 	kfree(batch);
+
 	if (n && !ok)
 		return ret ? ret : -ESRCH;
 	return 0;
@@ -338,38 +302,57 @@ static void p_hw_clear_task_slots(struct task_struct *t)
 		put_task_struct(t);
 }
 
-static void p_hw_remove_all(void)
+static void p_hw_teardown_point(struct p_hw_point *pt)
 {
 	unsigned long flags;
 	int i, j;
 
-	for (i = 0; i < P_BP_MAX_POINTS; i++) {
-		struct p_hw_point *pt = &p_hw[i];
+	pt->active = false;
+	pt->promoted = false;
+	/* Close the gate: handlers that have not entered yet will bail out. */
+	atomic_set(&pt->users, 0);
 
-		for (j = 0; j < P_HW_MAX_SLOTS; j++) {
-			struct perf_event *perf;
-			struct task_struct *t;
+	for (j = 0; j < P_HW_MAX_SLOTS; j++) {
+		struct perf_event *perf;
+		struct task_struct *t;
 
-			spin_lock_irqsave(&p_hw_slot_lock, flags);
-			perf = pt->slots[j].perf;
-			t = pt->slots[j].task;
-			pt->slots[j].perf = NULL;
-			pt->slots[j].task = NULL;
-			spin_unlock_irqrestore(&p_hw_slot_lock, flags);
+		spin_lock_irqsave(&p_hw_slot_lock, flags);
+		perf = pt->slots[j].perf;
+		t = pt->slots[j].task;
+		pt->slots[j].perf = NULL;
+		pt->slots[j].task = NULL;
+		spin_unlock_irqrestore(&p_hw_slot_lock, flags);
 
-			if (perf)
-				unregister_hw_breakpoint(perf);
-			if (t)
-				put_task_struct(t);
-		}
-		if (pt->records) {
-			vfree(pt->records);
-			pt->records = NULL;
-		}
-		pt->active = false;
-		pt->count = 0;
-		memset(&pt->cfg, 0, sizeof(pt->cfg));
+		/*
+		 * A task that is already exiting has its perf events released
+		 * by perf_event_exit_task() (our kprobe on it drops the slot
+		 * first).  Unregistering again would double-release the event.
+		 */
+		if (perf && !(t && (t->flags & PF_EXITING)))
+			unregister_hw_breakpoint(perf);
+		if (t)
+			put_task_struct(t);
 	}
+
+	/* Drain handlers that already entered before the gate closed. */
+	for (i = 0; i < 1000 && atomic_read(&pt->users); i++)
+		msleep(1);
+
+	if (pt->records) {
+		vfree(pt->records);
+		pt->records = NULL;
+	}
+	pt->count = 0;
+	atomic_set(&pt->hits, 0);
+	memset(&pt->cfg, 0, sizeof(pt->cfg));
+}
+
+static void p_hw_remove_all(void)
+{
+	int i;
+
+	for (i = 0; i < P_BP_MAX_POINTS; i++)
+		p_hw_teardown_point(&p_hw[i]);
 }
 
 /* ------------------------------------------------------------------ */
@@ -386,11 +369,12 @@ static void p_hw_attach_work(struct work_struct *work)
 	struct task_struct *t = w->task;
 	int i;
 
-	p_hw_resolve_step_syms();
 	mutex_lock(&p_hw_mutex);
-	for (i = 0; i < P_BP_MAX_POINTS; i++) {
-		if (p_hw[i].active && p_hw_scope_match(&p_hw[i].cfg, t))
-			p_hw_attach_task(&p_hw[i], t);
+	if (p_hw_task_ok(t)) {
+		for (i = 0; i < P_BP_MAX_POINTS; i++) {
+			if (p_hw[i].active && p_hw_want_thread(&p_hw[i], t))
+				p_hw_attach_one(&p_hw[i], t);
+		}
 	}
 	mutex_unlock(&p_hw_mutex);
 
@@ -436,15 +420,63 @@ static int p_hw_perf_exit_pre(struct kprobe *kp, struct pt_regs *regs)
 }
 
 /* ------------------------------------------------------------------ */
+/* bounded scope promotion (safety net)                                */
+/* ------------------------------------------------------------------ */
+/*
+ * A scope=MAIN_THREAD execute point is attached to the thread-group leader
+ * only.  If the hooked function turns out to be called from a worker thread
+ * the point never fires; in that case - and only then - the point is
+ * extended to a bounded set of the process' other threads.
+ */
+static void p_hw_promote_fn(struct work_struct *work)
+{
+	struct task_struct *leader;
+	int i, promoted = 0;
+
+	mutex_lock(&p_hw_mutex);
+	if (!p_hw_tgid) {
+		mutex_unlock(&p_hw_mutex);
+		return;
+	}
+
+	leader = p_task_get(p_hw_tgid);
+	if (!leader) {
+		mutex_unlock(&p_hw_mutex);
+		return;
+	}
+
+	for (i = 0; i < P_BP_MAX_POINTS; i++) {
+		struct p_hw_point *pt = &p_hw[i];
+
+		if (!pt->active || pt->promoted ||
+		    pt->cfg.scope != P_BP_MAIN_THREAD ||
+		    pt->cfg.type != P_BP_EXECUTE)
+			continue;
+		if (atomic_read(&pt->hits))
+			continue;	/* the leader is hitting: nothing to do */
+
+		pt->promoted = true;
+		p_hw_attach_threads(pt, leader, P_HW_PROMOTE_CAP, true);
+		promoted++;
+	}
+	p_task_put(leader);
+
+	if (promoted && ++p_hw_promote_tries < P_HW_PROMOTE_TRIES)
+		schedule_delayed_work(&p_hw_promote_work,
+				      msecs_to_jiffies(P_HW_PROMOTE_DELAY_MS));
+
+	mutex_unlock(&p_hw_mutex);
+}
+
+/* ------------------------------------------------------------------ */
 /* ioctls                                                              */
 /* ------------------------------------------------------------------ */
 long p_h_hwbp_set(unsigned long arg)
 {
 	struct p_bp_set_req req;
-	const struct p_bp_point *pts;
 	struct task_struct *task;
 	u32 i;
-	int ret = 0;
+	int ret = 0, armed = 0, need_promote = 0;
 
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
@@ -455,25 +487,17 @@ long p_h_hwbp_set(unsigned long arg)
 	if (!task)
 		return -ESRCH;
 
+	cancel_delayed_work_sync(&p_hw_promote_work);
+
 	mutex_lock(&p_hw_mutex);
 	p_hw_remove_all();
-	p_hw_tgid = req.tgid;
-
-	pts = req.points;
-	if (req.points[0].address < 0x10000ULL) {
-		const struct p_bp_config *cfg_req =
-			(const struct p_bp_config *)&req;
-		if (cfg_req->points[0].address >= 0x10000ULL)
-			pts = cfg_req->points;
-	}
+	p_hw_tgid = 0;
+	p_hw_promote_tries = 0;
 
 	for (i = 0; i < req.point_count; i++) {
-		struct p_bp_point pc_local = pts[i];
-		struct p_bp_point *pc = &pc_local;
+		struct p_bp_point *pc = &req.points[i];
 		struct p_hw_point *pt = &p_hw[i];
 
-		if (pc->type == P_BP_EXECUTE)
-			pc->length = 4;
 		if (!pc->address || pc->length < 1 || pc->length > 8 ||
 		    pc->scope > P_BP_ALL_THREADS) {
 			ret = -EINVAL;
@@ -483,7 +507,9 @@ long p_h_hwbp_set(unsigned long arg)
 			ret = -EINVAL;
 			break;
 		}
-		if (pc->type == P_BP_EXECUTE && (pc->address & 3)) {
+		/* an execute breakpoint must be 4-byte aligned, length 4 */
+		if (pc->type == P_BP_EXECUTE &&
+		    ((pc->address & 3) || pc->length != 4)) {
 			ret = -EINVAL;
 			break;
 		}
@@ -495,21 +521,44 @@ long p_h_hwbp_set(unsigned long arg)
 			break;
 		}
 		spin_lock_init(&pt->lock);
+		atomic_set(&pt->hits, 0);
+		atomic_set(&pt->users, 1);	/* gate open */
 		pt->cfg = *pc;
 		pt->count = 0;
-
-		ret = p_hw_attach_all(pt, task);
-		if (ret)
-			break;
+		pt->promoted = false;
 		pt->active = true;
+
+		ret = p_hw_attach_threads(pt, task, P_HW_MAX_SLOTS, false);
+		if (ret) {
+			/*
+			 * This point could not be armed at all (for example the
+			 * 5th execute point on a 4-BRP core).  Keep the ones
+			 * that did arm instead of failing the whole request.
+			 */
+			p_hw_teardown_point(pt);
+			continue;
+		}
+		armed++;
+		if (pc->scope == P_BP_MAIN_THREAD &&
+		    pc->type == P_BP_EXECUTE)
+			need_promote = 1;
 	}
+	p_hw_tgid = armed ? req.tgid : 0;
 	mutex_unlock(&p_hw_mutex);
 	p_task_put(task);
-	return ret;
+
+	if (need_promote)
+		schedule_delayed_work(&p_hw_promote_work,
+				      msecs_to_jiffies(P_HW_PROMOTE_DELAY_MS));
+
+	if (!armed)
+		return ret ? ret : -ENOSPC;
+	return 0;
 }
 
 long p_h_hwbp_remove(unsigned long arg)
 {
+	cancel_delayed_work_sync(&p_hw_promote_work);
 	mutex_lock(&p_hw_mutex);
 	p_hw_remove_all();
 	p_hw_tgid = 0;
@@ -665,6 +714,7 @@ long p_h_hwbp_clear_records(unsigned long arg)
 int p_hwbp_init(void)
 {
 	memset(p_hw, 0, sizeof(p_hw));
+	INIT_DELAYED_WORK(&p_hw_promote_work, p_hw_promote_fn);
 
 	memset(&p_kp_wakeup, 0, sizeof(p_kp_wakeup));
 	p_kp_wakeup.symbol_name = "wake_up_new_task";
@@ -685,6 +735,7 @@ int p_hwbp_init(void)
 
 void p_hwbp_exit(void)
 {
+	cancel_delayed_work_sync(&p_hw_promote_work);
 	if (p_hw_kp_wakeup_ok)
 		unregister_kprobe(&p_kp_wakeup);
 	if (p_hw_kp_exit_ok)

@@ -8,12 +8,19 @@
 #include <linux/mutex.h>
 #include "p_abi.h"
 
+/* One perf event per scope-matching thread; bounded like the HWBP engine. */
+#define P_ENG_MAX_SLOTS	32
+
 struct p_eng;
+struct task_struct;
 struct p_eng_point {
 	bool active;
 	struct p_eng *eng;
 	struct p_bp_point cfg;
-	struct perf_event *perf;
+	struct perf_event *perf[P_ENG_MAX_SLOTS];
+	struct task_struct *task[P_ENG_MAX_SLOTS];
+	u32 nperf;
+	atomic_t users;		/* overflow handlers in flight */
 	struct p_bp_record *records;
 	u32 count;
 	spinlock_t lock;
@@ -27,6 +34,7 @@ struct p_eng_point {
 struct p_eng {
 	bool is_clone;
 	int tgid;
+	int tid;
 	struct mutex mtx;
 	struct p_eng_point pts[P_BP_MAX_POINTS];
 };

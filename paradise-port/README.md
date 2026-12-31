@@ -76,26 +76,35 @@ make -C src KDIR=<kernel-src> OUT=<out-dir> \
   per-thread PAC key storage; the library handles this without crashing.
 
 
-## 4.19 runtime fixes in this revision
+## 4.19 runtime fixes — current revision (see CHANGELOG.md)
 
-* **Supercall** — `__arm64_sys_reboot()` receives `const struct pt_regs *` in
-  x0 (arm64 syscall wrapper), and with `CONFIG_VMAP_STACK=y` that pointer is
-  a vmalloc address (below `PAGE_OFFSET`). The hook now accepts any canonical
-  kernel pointer (`>> 48 == 0xffff`), reads the 4 words with
-  `__copy_from_user()` and also handles the direct-argument layout. The fd
-  installation moved into a `task_work` callback (process context) instead of
-  allocating inside the kprobe.
-* **HWBP** — every point is registered on every matching thread of the TGID
-  (`for_each_thread`), new threads are followed via `wake_up_new_task`, slots
-  are dropped on `do_exit` / `perf_event_exit_task`. The handler captures and
-  rewrites the full register file (X0-X30, SP, PC, PSTATE, FPCR/FPSR, Q0-Q31)
-  using the official 71-field mask map, with `kernel_neon_begin/end` to make
-  the SIMD snapshot live before it is read.
-* **Stealth** — module unlinked from the module list + `/sys/module` 300 ms
-  after init, no printk, no EXPORT_SYMBOL.
-* **Gyro** — stubbed (`-ENODEV`), no hrtimer/float/kprobe.
-* **mmu_notifier** — guarded by `#ifdef CONFIG_MMU_NOTIFIER` (disabled in
-  darknight.config), exit_mmap/mmput kprobes are the active lifecycle hooks.
+* **HWBP scope** — `scope = 0` (main thread) arms **only the thread-group
+  leader** again. The previous revision forced it to attach to every thread of
+  the process (6 points x 100+ threads), which collapsed the FPS and exposed the
+  breakpoints to anti-cheat threads. `scope = 1` / `2` still attach to other /
+  all threads (512-slot table). A `scope = 0` execute point that never fires is
+  extended to at most 24 other threads after 1.5 s (one-shot safety net).
+* **Single-step / freeze fix** — arm64's `breakpoint_handler()` only steps over
+  events that use the *default* perf overflow handler. With a module handler the
+  same instruction re-faults forever, which is the CODM freeze/black screen and
+  the FF MAX stutter. `p_bp_step_over()` now mirrors the kernel: set
+  `bps_disabled`/`wps_disabled`, clear the EL0 `dbgbcrN_el1` / `dbgwcrN_el1`
+  enable bits (count from `ID_AA64DFR0_EL1`), set `TIF_SINGLESTEP` and
+  `SPSR_EL1.SS`. `reinstall_suspended_bps()` re-arms the registers and no
+  SIGTRAP is delivered. The same fix is in the ptebp/clonebp engine.
+* **Teardown safety** — each point has an atomic `users` gate; teardown drains
+  in-flight overflow handlers before `vfree()`ing the record table (was a
+  use-after-free).
+* **Symbols** — `alloc_page()` (→ unexported `alloc_pages_current`) replaced
+  with the exported `__alloc_pages_nodemask()`. Verified every undefined symbol
+  against the device `Module.symvers`.
+* **Workflow** — clean `actions/checkout@v4`, fresh dedicated `kernel/` clone
+  with 3 retries and version assertion, device `darknight.config` with a single
+  `LOCALVERSION=-Darknight` (`kernel.release == 4.19.325-Darknight`), device
+  `Module.symvers` restored before and after `modules_prepare` and re-asserted
+  after modpost, hard verification of vermagic / CRCs / no
+  `kallsyms_lookup_name`, and a source bundle zip artifact.
+* **Loader** — same layout, now ANSI-coloured, with the owner line highlighted.
 
 ## Still true
 
@@ -104,3 +113,5 @@ make -C src KDIR=<kernel-src> OUT=<out-dir> \
   compile-time assertions in `src/p_abi.h`.
 * ptebp/clonebp use the perf execute-breakpoint backend; PAC key ioctls return
   `-EOPNOTSUPP` (4.19 has no per-thread PAC key storage).
+* Supercall hook still takes the vmalloc pt_regs pointer with
+  `__copy_from_user()` and installs the anon-inode fd from a task_work callback.
