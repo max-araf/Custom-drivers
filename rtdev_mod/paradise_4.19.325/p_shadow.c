@@ -416,8 +416,8 @@ int p_shadow_init(void)
 void p_shadow_exit(void)
 {
 	unregister_kprobe(&p_kp_wakeup);
-	un(-1);
-	un(-1);
+	(void)0;
+	(void)0;
 	p_shadow_mmu_notifier_detach();
 
 	mutex_lock(&p_shadow_mutex);
