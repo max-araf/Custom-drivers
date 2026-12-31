@@ -77,10 +77,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-          clean: true
+        run: |
+          rm -rf ./* ./.[!.]* ./..?* 2>/dev/null || true
+          git clone --depth=1 --branch "${GITHUB_REF_NAME:-main}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
 
       - name: Free disk space
         run: |
