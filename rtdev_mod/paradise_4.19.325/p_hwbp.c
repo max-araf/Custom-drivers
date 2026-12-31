@@ -62,53 +62,99 @@ static bool p_hw_kp_perf_exit_ok;
 /* breakpoint handler                                                  */
 /* ------------------------------------------------------------------ */
 
-#include <linux/kallsyms.h>
 #include <asm/debug-monitors.h>
 #include <asm/hw_breakpoint.h>
+#include <asm/sysreg.h>
 
-typedef void (*p_toggle_bp_fn)(int reg, enum dbg_active_el el, int enable);
-typedef void (*p_user_ss_fn)(struct task_struct *task);
-
-static p_toggle_bp_fn p_toggle_bp_regs;
-static p_user_ss_fn p_user_enable_ss;
-static bool p_step_syms_done;
+#define P_DIS_EL0_REG(reg) do { \
+u64 __v = read_sysreg(reg); \
+if ((__v & 1ULL) && (((__v >> 1) & 3ULL) == 2ULL)) \
+write_sysreg(__v & ~1ULL, reg); \
+} while (0)
 
 void p_hw_resolve_step_syms(void);
 void p_hw_step_over(struct pt_regs *regs, bool is_exec);
 
 void p_hw_resolve_step_syms(void)
 {
-if (p_step_syms_done)
-return;
-p_toggle_bp_regs = (p_toggle_bp_fn)kallsyms_lookup_name("toggle_bp_registers");
-p_user_enable_ss = (p_user_ss_fn)kallsyms_lookup_name("user_enable_single_step");
-p_step_syms_done = true;
+}
+
+static void p_disable_el0_bcr(void)
+{
+int i, n = ((read_sysreg(id_aa64dfr0_el1) >> 12) & 0xf) + 1;
+
+for (i = 0; i < n; i++) {
+switch (i) {
+case 0:  P_DIS_EL0_REG(dbgbcr0_el1);  break;
+case 1:  P_DIS_EL0_REG(dbgbcr1_el1);  break;
+case 2:  P_DIS_EL0_REG(dbgbcr2_el1);  break;
+case 3:  P_DIS_EL0_REG(dbgbcr3_el1);  break;
+case 4:  P_DIS_EL0_REG(dbgbcr4_el1);  break;
+case 5:  P_DIS_EL0_REG(dbgbcr5_el1);  break;
+case 6:  P_DIS_EL0_REG(dbgbcr6_el1);  break;
+case 7:  P_DIS_EL0_REG(dbgbcr7_el1);  break;
+case 8:  P_DIS_EL0_REG(dbgbcr8_el1);  break;
+case 9:  P_DIS_EL0_REG(dbgbcr9_el1);  break;
+case 10: P_DIS_EL0_REG(dbgbcr10_el1); break;
+case 11: P_DIS_EL0_REG(dbgbcr11_el1); break;
+case 12: P_DIS_EL0_REG(dbgbcr12_el1); break;
+case 13: P_DIS_EL0_REG(dbgbcr13_el1); break;
+case 14: P_DIS_EL0_REG(dbgbcr14_el1); break;
+case 15: P_DIS_EL0_REG(dbgbcr15_el1); break;
+}
+}
+isb();
+}
+
+static void p_disable_el0_wcr(void)
+{
+int i, n = ((read_sysreg(id_aa64dfr0_el1) >> 20) & 0xf) + 1;
+
+for (i = 0; i < n; i++) {
+switch (i) {
+case 0:  P_DIS_EL0_REG(dbgwcr0_el1);  break;
+case 1:  P_DIS_EL0_REG(dbgwcr1_el1);  break;
+case 2:  P_DIS_EL0_REG(dbgwcr2_el1);  break;
+case 3:  P_DIS_EL0_REG(dbgwcr3_el1);  break;
+case 4:  P_DIS_EL0_REG(dbgwcr4_el1);  break;
+case 5:  P_DIS_EL0_REG(dbgwcr5_el1);  break;
+case 6:  P_DIS_EL0_REG(dbgwcr6_el1);  break;
+case 7:  P_DIS_EL0_REG(dbgwcr7_el1);  break;
+case 8:  P_DIS_EL0_REG(dbgwcr8_el1);  break;
+case 9:  P_DIS_EL0_REG(dbgwcr9_el1);  break;
+case 10: P_DIS_EL0_REG(dbgwcr10_el1); break;
+case 11: P_DIS_EL0_REG(dbgwcr11_el1); break;
+case 12: P_DIS_EL0_REG(dbgwcr12_el1); break;
+case 13: P_DIS_EL0_REG(dbgwcr13_el1); break;
+case 14: P_DIS_EL0_REG(dbgwcr14_el1); break;
+case 15: P_DIS_EL0_REG(dbgwcr15_el1); break;
+}
+}
+isb();
 }
 
 void p_hw_step_over(struct pt_regs *regs, bool is_exec)
 {
 struct debug_info *di;
 
-if (!regs || !user_mode(regs) || !p_toggle_bp_regs)
+if (!regs || !user_mode(regs))
 return;
 
 di = &current->thread.debug;
 if (is_exec) {
 di->bps_disabled = 1;
-p_toggle_bp_regs(AARCH64_DBG_REG_BCR, DBG_ACTIVE_EL0, 0);
+p_disable_el0_bcr();
 if (di->wps_disabled)
 return;
 } else {
 di->wps_disabled = 1;
-p_toggle_bp_regs(AARCH64_DBG_REG_WCR, DBG_ACTIVE_EL0, 0);
+p_disable_el0_wcr();
 if (di->bps_disabled)
 return;
 }
 
 if (test_thread_flag(TIF_SINGLESTEP)) {
 di->suspended_step = 1;
-} else if (p_user_enable_ss) {
-p_user_enable_ss(current);
 } else if (!test_and_set_thread_flag(TIF_SINGLESTEP)) {
 regs->pstate |= DBG_SPSR_SS;
 }
