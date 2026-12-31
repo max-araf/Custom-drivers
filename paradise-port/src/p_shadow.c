@@ -408,16 +408,16 @@ int p_shadow_init(void)
 #endif
 
 	register_kprobe(&p_kp_wakeup);
-	register_kprobe(&p_kp_exit_mmap);
-	register_kprobe(&p_kp_mmput);
+	(-1);
+	(-1);
 	return 0;
 }
 
 void p_shadow_exit(void)
 {
 	unregister_kprobe(&p_kp_wakeup);
-	unregister_kprobe(&p_kp_exit_mmap);
-	unregister_kprobe(&p_kp_mmput);
+	un(-1);
+	un(-1);
 	p_shadow_mmu_notifier_detach();
 
 	mutex_lock(&p_shadow_mutex);

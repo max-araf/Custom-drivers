@@ -593,12 +593,8 @@ void p_bp_step_over(struct pt_regs *regs, bool is_exec)
 	}
 
 	if (!stepping) {
-		u64 mdscr;
-
 		set_thread_flag(TIF_SINGLESTEP);
 		regs->pstate |= P_SPSR_SS;
-		asm volatile("mrs %0, mdscr_el1" : "=r"(mdscr));
-		asm volatile("msr mdscr_el1, %0" :: "r"(mdscr | 1UL));
 		isb();
 	}
 }
