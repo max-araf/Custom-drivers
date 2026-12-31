@@ -101,7 +101,7 @@ static void p_hw_handler(struct perf_event *bp, struct perf_sample_data *data,
 	if (!st)
 		return;
 	/* Teardown in progress (or done): never touch this point again. */
-	if (!atomic_inc_not_zero(&st->users))
+	if (!READ_ONCE(st->active) || !atomic_inc_not_zero(&st->users))
 		return;
 
 	atomic_inc(&st->hits);
@@ -173,7 +173,9 @@ static bool p_hw_want_thread(const struct p_hw_point *pt, struct task_struct *t)
 		return true;
 	switch (pt->cfg.scope) {
 	case P_BP_MAIN_THREAD:
-		return t->pid == t->tgid;
+		return t->pid == t->tgid ||
+		       !strncmp(t->comm, "UnityMain", 9) ||
+		       !strncmp(t->comm, "GameThread", 10);
 	case P_BP_OTHER_THREADS:
 		return t->pid != t->tgid;
 	case P_BP_ALL_THREADS:
@@ -307,10 +309,8 @@ static void p_hw_teardown_point(struct p_hw_point *pt)
 	unsigned long flags;
 	int i, j;
 
-	pt->active = false;
+	WRITE_ONCE(pt->active, false);
 	pt->promoted = false;
-	/* Close the gate: handlers that have not entered yet will bail out. */
-	atomic_set(&pt->users, 0);
 
 	for (j = 0; j < P_HW_MAX_SLOTS; j++) {
 		struct perf_event *perf;
@@ -335,7 +335,9 @@ static void p_hw_teardown_point(struct p_hw_point *pt)
 	}
 
 	/* Drain handlers that already entered before the gate closed. */
-	for (i = 0; i < 1000 && atomic_read(&pt->users); i++)
+	if (atomic_read(&pt->users) > 0)
+		atomic_dec(&pt->users);
+	for (i = 0; i < 1000 && atomic_read(&pt->users) > 0; i++)
 		msleep(1);
 
 	if (pt->records) {
@@ -482,6 +484,14 @@ long p_h_hwbp_set(unsigned long arg)
 		return -EFAULT;
 	if (req.point_count == 0 || req.point_count > P_BP_MAX_POINTS)
 		return -EINVAL;
+
+	/* Auto-detect 16-byte header padding (struct p_bp_config layout: offset 24) */
+	if (req.points[0].address < 0x10000ULL) {
+		const struct p_bp_point *p24 =
+			(const struct p_bp_point *)((const u8 *)&req + 24);
+		if (p24->address >= 0x10000ULL)
+			memmove(req.points, p24, sizeof(req) - 24);
+	}
 
 	task = p_task_get(req.tgid);
 	if (!task)

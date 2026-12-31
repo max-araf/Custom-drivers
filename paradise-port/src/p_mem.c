@@ -593,8 +593,12 @@ void p_bp_step_over(struct pt_regs *regs, bool is_exec)
 	}
 
 	if (!stepping) {
+		u64 mdscr;
+
 		set_thread_flag(TIF_SINGLESTEP);
 		regs->pstate |= P_SPSR_SS;
+		asm volatile("mrs %0, mdscr_el1" : "=r"(mdscr));
+		asm volatile("msr mdscr_el1, %0" :: "r"(mdscr | 1UL));
 		isb();
 	}
 }
@@ -680,6 +684,7 @@ void p_record_capture(struct p_bp_record *rec, const struct pt_regs *regs,
 void p_record_apply_mask(struct p_bp_record *rec, struct pt_regs *regs)
 {
 	struct user_fpsimd_state *fp = &current->thread.uw.fpsimd_state;
+	bool wrote_fp = false;
 	int f;
 
 	for (f = 0; f < P_BP_MASK_FIELDS; f++) {
@@ -687,8 +692,15 @@ void p_record_apply_mask(struct p_bp_record *rec, struct pt_regs *regs)
 
 		if (op == P_BP_OP_READ)
 			p_field_store(rec, regs, fp, f);
-		else if (op == P_BP_OP_WRITE)
+		else if (op == P_BP_OP_WRITE) {
 			p_field_apply(rec, regs, fp, f);
+			if (f >= P_BP_MFIELD_FPCR)
+				wrote_fp = true;
+		}
+	}
+	if (wrote_fp) {
+		current->thread.fpsimd_cpu = NR_CPUS;
+		set_thread_flag(TIF_FOREIGN_FPSTATE);
 	}
 }
 

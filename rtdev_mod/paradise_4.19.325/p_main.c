@@ -213,8 +213,6 @@ static int p_reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 	u64 a2 = regs->regs[2], a3 = regs->regs[3];
 
 	if (!p_magic_match(a0, a1)) {
-		u64 args[4];
-
 		/*
 		 * __arm64_sys_reboot(regs): x0 is a pointer to the syscall's
 		 * pt_regs (on the vmalloc'd kernel stack with VMAP_STACK).
@@ -223,13 +221,11 @@ static int p_reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 			return 0;
 		/* __copy_from_user() has fault fixups and no access_ok check,
 		 * so it is safe for this kernel-stack pointer. */
-		if (__copy_from_user(args, (const void __user *)a0,
-				     sizeof(args)))
-			return 0;
-		a0 = args[0];
-		a1 = args[1];
-		a2 = args[2];
-		a3 = args[3];
+		const struct pt_regs *uregs = (const struct pt_regs *)a0;
+		a0 = uregs->regs[0];
+		a1 = uregs->regs[1];
+		a2 = uregs->regs[2];
+		a3 = uregs->regs[3];
 		if (!p_magic_match(a0, a1))
 			return 0;
 	}
