@@ -158,15 +158,85 @@ static bool p_hw_task_ok(struct task_struct *t)
 	return true;
 }
 
+static bool p_hw_name_prefix(const char *s, const char *pfx)
+{
+	while (*pfx) {
+		if (*s++ != *pfx++)
+			return false;
+	}
+	return true;
+}
+
+static bool p_hw_name_has(const char *hay, const char *needle)
+{
+	const char *h, *n;
+
+	for (; *hay; hay++) {
+		h = hay;
+		n = needle;
+		while (*n && *h == *n) {
+			h++;
+			n++;
+		}
+		if (!*n)
+			return true;
+	}
+	return false;
+}
+
+static bool p_hw_is_game_thread(struct task_struct *t)
+{
+	const char *c = t->comm;
+
+	if (t->pid == t->tgid)
+		return true;
+	/* Unity (Free Fire, CODM), UE4/5 (PUBGM, BGMI), Messiah/Native (Blood Strike) */
+	return p_hw_name_prefix(c, "UnityMain") ||
+	       p_hw_name_prefix(c, "GameThread") ||
+	       p_hw_name_prefix(c, "NativeThread") ||
+	       p_hw_name_prefix(c, "MainThread") ||
+	       p_hw_name_prefix(c, "GameMain") ||
+	       p_hw_name_prefix(c, "LogicThread") ||
+	       p_hw_name_prefix(c, "GLThread");
+}
+
+static bool p_hw_is_skip_thread(struct task_struct *t)
+{
+	const char *c = t->comm;
+
+	/* Skip Android/ART/Audio/Binder noise & anti-cheat threads to prevent lag & bans */
+	return p_hw_name_prefix(c, "Binder:") ||
+	       p_hw_name_prefix(c, "HeapTask") ||
+	       p_hw_name_prefix(c, "Jit ") ||
+	       p_hw_name_prefix(c, "Finalizer") ||
+	       p_hw_name_prefix(c, "ReferenceQueue") ||
+	       p_hw_name_prefix(c, "Signal Catcher") ||
+	       p_hw_name_prefix(c, "Profile Saver") ||
+	       p_hw_name_prefix(c, "hwui") ||
+	       p_hw_name_prefix(c, "Audio") ||
+	       p_hw_name_prefix(c, "OpenSL") ||
+	       p_hw_name_prefix(c, "FMOD") ||
+	       p_hw_name_prefix(c, "Wwise") ||
+	       p_hw_name_prefix(c, "Media") ||
+	       p_hw_name_prefix(c, "OkHttp") ||
+	       p_hw_name_prefix(c, "Cronet") ||
+	       p_hw_name_has(c, "anogs") ||
+	       p_hw_name_has(c, "tersafe") ||
+	       p_hw_name_has(c, "tprt") ||
+	       p_hw_name_has(c, "tss") ||
+	       p_hw_name_has(c, "bugly") ||
+	       p_hw_name_has(c, "ace_");
+}
+
 static bool p_hw_want_thread(const struct p_hw_point *pt, struct task_struct *t)
 {
 	switch (pt->cfg.scope) {
 	case P_BP_MAIN_THREAD:
-		return t->pid == t->tgid;
+		return p_hw_is_game_thread(t);
 	case P_BP_OTHER_THREADS:
-		return t->pid != t->tgid;
+		return !p_hw_is_game_thread(t) && !p_hw_is_skip_thread(t);
 	case P_BP_ALL_THREADS:
-		return true;
+		return !p_hw_is_skip_thread(t);
 	}
 	return false;
 }
