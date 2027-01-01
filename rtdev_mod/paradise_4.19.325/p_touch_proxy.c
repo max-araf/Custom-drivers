@@ -174,7 +174,7 @@ static ssize_t p_touch_read_proxy(struct file *file, char __user *ubuf,
 	}
 	/* every event carries the timestamp of the first real event */
 	for (i = 0; i < n; i++)
-		memcpy(&out[i].time, p_tr_in, sizeof(out[i].time));
+		memcpy(&out[i], p_tr_in, offsetof(struct input_event, type));
 
 	if (n && copy_to_user(ubuf, p_tr_out, (unsigned long)n * sizeof(*out))) {
 		mutex_unlock(&ts->lock);
