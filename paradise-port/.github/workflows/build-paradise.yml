@@ -1,0 +1,426 @@
+name: Build paradise.ko (4.19.325-Darknight, Non-GKI)
+
+# Builds rtdev_mod/paradise_4.19.325/paradise.ko against the real
+# 4.19.325-Darknight kernel tree with Neutron Clang 24 (the exact toolchain
+# that built the device kernel), verifies vermagic / symbol CRCs / ABI,
+# generates paradise-loader.sh with the module embedded and uploads a
+# complete source bundle.
+#
+# Key guarantees:
+#   * actions/checkout@v4 does a clean checkout (no rm -rf / git clone hacks)
+#   * kernel/ is always a fresh, dedicated clone of the 4.19.325 tree
+#   * out/ is configured from the device darknight.config with a single
+#     -Darknight localversion (kernel.release == 4.19.325-Darknight)
+#   * out/Module.symvers is the device-exact CRCs file, restored AFTER
+#     modules_prepare and verified before and after the module build
+#   * the verify step fails the run on vermagic mismatch, missing CRCs or any
+#     reference to kallsyms_lookup_name / other unexported symbols
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Kernel git URL"
+        required: false
+        default: "https://github.com/Samsung-Galaxy-A13-A135F-Development/android_kernel_samsung_exynos850.git"
+      kernel_branch:
+        description: "Kernel branch or tag"
+        required: false
+        default: "lineage-24.0"
+      full_kernel_build:
+        description: "Rebuild the whole kernel to regenerate Module.symvers (slow; not needed while the device symvers matches)"
+        type: boolean
+        required: false
+        default: false
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'paradise-port/**'
+      - 'rtdev_mod/paradise_4.19.325/**'
+      - 'rtdev_mod/rtdev_4.19.325/darknight.config'
+      - 'Module.symvers'
+      - '.github/workflows/build-paradise.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paradise-darknight-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ARCH: arm64
+  EXPECTED_RELEASE: "4.19.325-Darknight"
+  EXPECTED_VERMAGIC: "4.19.325-Darknight SMP preempt mod_unload modversions aarch64"
+  KERNEL_LOCALVERSION: "-Darknight"
+  NEUTRON_TAG: "06092026"
+  NEUTRON_LLVM_COMMIT: "f42c87ba2c70219b1f4ad1f031a5b6a1ea6603fb"
+  CLANG_URL: "https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/06092026/neutron-clang-06092026.tar.zst"
+  CLANG_SHA256: "531083928c8e37f6b31e324dbfd0b5a8323f989b1c57ff2c1368b889b5b1bd30"
+  KBUILD_BUILD_USER: max-araf
+  KBUILD_BUILD_HOST: DarknightCI
+
+jobs:
+  build:
+    name: paradise.ko / 4.19.325-Darknight / Clang 24
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      KERNEL_SRC: ${{ github.workspace }}/kernel
+      KERNEL_OUT: ${{ github.workspace }}/out
+      MOD_DIR: ${{ github.workspace }}/rtdev_mod/paradise_4.19.325
+      TC_DIR: ${{ github.workspace }}/neutron-clang
+      DIAG_DIR: ${{ github.workspace }}/diag
+      DEVICE_SYMVERS: ${{ github.workspace }}/paradise-port/refs/Module.symvers
+      DEVICE_CONFIG: ${{ github.workspace }}/rtdev_mod/rtdev_4.19.325/darknight.config
+      FALLBACK_CONFIG: ${{ github.workspace }}/paradise-port/refs/darknight.config
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          clean: true
+
+      - name: Static source checks (stealth hard rules)
+        run: |
+          set -euo pipefail
+          python3 paradise-port/tools/verify_source.py | tee source-verify.txt
+          grep -q '^SOURCE_VERIFY OK' source-verify.txt
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /usr/share/swift /usr/local/share/boost \
+            "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" 2>/dev/null || true
+          df -h /
+
+      - name: Install host build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            bc bison build-essential ca-certificates ccache cpio curl \
+            device-tree-compiler dwarves file flex gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi git kmod libelf-dev libncurses-dev \
+            libssl-dev lz4 python3 python-is-python3 tar unzip wget \
+            xz-utils zip zstd
+
+      # ---------------------------------------------------------------- #
+      # Sources: sync paradise-port/src -> rtdev_mod/paradise_4.19.325    #
+      # ---------------------------------------------------------------- #
+      - name: Sync module sources (paradise-port/src -> rtdev_mod/paradise_4.19.325)
+        run: |
+          set -euo pipefail
+          mkdir -p rtdev_mod
+          rm -rf "$MOD_DIR"
+          mkdir -p "$MOD_DIR"
+          cp -a paradise-port/src/. "$MOD_DIR"/
+          echo "--- module tree ---"
+          ls -la "$MOD_DIR"
+          echo "--- parity check (src vs rtdev_mod) ---"
+          if diff -r paradise-port/src "$MOD_DIR" >/dev/null; then
+            echo "PARITY OK: both directories are identical"
+          else
+            echo "::error::paradise-port/src and rtdev_mod/paradise_4.19.325 differ"
+            diff -r paradise-port/src "$MOD_DIR" | head -40
+            exit 1
+          fi
+
+      # ---------------------------------------------------------------- #
+      # Toolchain                                                         #
+      # ---------------------------------------------------------------- #
+      - name: Cache Neutron Clang 24 toolchain
+        id: tc_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            neutron-clang
+            ~/.neutron-tc/glibc
+          key: neutron-clang-${{ env.NEUTRON_TAG }}-glibc-patched-v1
+
+      - name: Install Neutron Clang 24 + LLD 24
+        if: steps.tc_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf "$TC_DIR"; mkdir -p "$TC_DIR"; cd "$TC_DIR"
+          ok=0
+          if [ -n "${CLANG_URL:-}" ]; then
+            if curl -fSL --retry 3 --retry-delay 5 "$CLANG_URL" -o neutron.tar.zst; then
+              echo "${CLANG_SHA256}  neutron.tar.zst" | sha256sum -c -
+              tar -I zstd -xf neutron.tar.zst
+              rm -f neutron.tar.zst
+              ok=1
+            else
+              echo "::warning title=CLANG_URL download failed::Falling back to antman -S=${NEUTRON_TAG}"
+            fi
+          fi
+          if [ "$ok" != 1 ]; then
+            curl -fsSL https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman -o antman
+            chmod +x antman
+            ./antman --noaxel --noprogress -S="$NEUTRON_TAG"
+            rm -f antman
+          fi
+          # antman leaves the toolchain in $TC_DIR; some tarballs have a subdir
+          if [ ! -x "$TC_DIR/bin/clang" ]; then
+            sub=$(find "$TC_DIR" -maxdepth 2 -type d -name bin | head -1)
+            [ -n "$sub" ] || { echo "::error::no bin/ in toolchain"; exit 1; }
+            mv "$(dirname "$sub")"/* "$TC_DIR"/ 2>/dev/null || true
+          fi
+
+      - name: Patch toolchain for runner glibc and verify Clang 24
+        run: |
+          set -euo pipefail
+          mkdir -p "$DIAG_DIR"
+          if ! "$TC_DIR/bin/clang" --version >/dev/null 2>&1; then
+            echo "Applying antman glibc patch for the runner"
+            cd "$TC_DIR"
+            curl -fsSL https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman -o antman
+            chmod +x antman
+            ./antman --patch=glibc
+            rm -f antman
+          fi
+          "$TC_DIR/bin/clang" --version | tee "$DIAG_DIR/clang-version.txt"
+          "$TC_DIR/bin/ld.lld" --version | tee -a "$DIAG_DIR/clang-version.txt"
+          grep -q '24\.0\.0git' "$DIAG_DIR/clang-version.txt" || {
+            echo "::error::clang is not 24.0.0git"; exit 1; }
+          grep -q 'LLD 24\.0\.0' "$DIAG_DIR/clang-version.txt" || {
+            echo "::error::ld.lld is not 24.0.0"; exit 1; }
+          echo "$TC_DIR/bin" >> "$GITHUB_PATH"
+
+      # ---------------------------------------------------------------- #
+      # Kernel source (always clean)                                      #
+      # ---------------------------------------------------------------- #
+      - name: Clone 4.19.325 kernel (dedicated kernel/ folder)
+        env:
+          KREPO: ${{ inputs.kernel_repo || 'https://github.com/Samsung-Galaxy-A13-A135F-Development/android_kernel_samsung_exynos850.git' }}
+          KBRANCH: ${{ inputs.kernel_branch || 'lineage-24.0' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$DIAG_DIR"
+          rm -rf "$KERNEL_SRC"
+          ok=0
+          for attempt in 1 2 3; do
+            echo "[clone] attempt $attempt: $KREPO @ $KBRANCH"
+            if git clone --depth 1 --single-branch -b "$KBRANCH" "$KREPO" "$KERNEL_SRC"; then
+              ok=1; break
+            fi
+            rm -rf "$KERNEL_SRC"
+            sleep 5
+          done
+          [ "$ok" = 1 ] || { echo "::error::kernel clone failed after 3 attempts"; exit 1; }
+          [ -f "$KERNEL_SRC/Makefile" ] || { echo "::error::kernel/Makefile missing"; exit 1; }
+          git -C "$KERNEL_SRC" log -n 3 --oneline | tee "$DIAG_DIR/kernel-commits.txt"
+          V=$(awk -F' = ' '/^VERSION =/{v=$2} /^PATCHLEVEL =/{p=$2} /^SUBLEVEL =/{s=$2} END{print v"."p"."s}' "$KERNEL_SRC/Makefile")
+          echo "kernel version: $V"
+          [ "$V" = "4.19.325" ] || { echo "::error::kernel is $V, expected 4.19.325"; exit 1; }
+          ls "$KERNEL_SRC/arch/arm64/configs" | head -20
+
+      - name: Kernel tree compatibility fix (missing struct bpf_map_memory)
+        run: |
+          set -euo pipefail
+          python3 paradise-port/tools/fix_kernel_headers.py "$KERNEL_SRC"
+
+      # ---------------------------------------------------------------- #
+      # out/ .config (device exact, single -Darknight)                    #
+      # ---------------------------------------------------------------- #
+      - name: Prepare out/ config (device darknight.config, LOCALVERSION=-Darknight)
+        id: kconfig
+        run: |
+          set -euo pipefail
+          mkdir -p "$KERNEL_OUT" "$DIAG_DIR"
+          CFG=""
+          for c in "$DEVICE_CONFIG" "$FALLBACK_CONFIG" \
+                   "$GITHUB_WORKSPACE/darknight.config" \
+                   "$GITHUB_WORKSPACE/configs/darknight.config"; do
+            if [ -f "$c" ]; then CFG="$c"; break; fi
+          done
+          [ -n "$CFG" ] || {
+            echo "::error::darknight.config not found (looked in rtdev_mod/rtdev_4.19.325 and paradise-port/refs)"
+            exit 1; }
+          echo "using device config: $CFG"
+          cp "$CFG" "$KERNEL_OUT/.config"
+
+          MK=(make -C "$KERNEL_SRC" O="$KERNEL_OUT" ARCH=arm64
+              CC=clang LD=ld.lld LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++
+              CROSS_COMPILE=aarch64-linux-gnu-
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+              CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+              LOCALVERSION="$KERNEL_LOCALVERSION"
+              KCFLAGS=-mno-outline-atomics)
+
+          # The device config already carries CONFIG_LOCALVERSION="-Darknight";
+          # clear it so LOCALVERSION supplies it exactly once
+          # (otherwise the release becomes 4.19.325-Darknight-Darknight).
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=""/' "$KERNEL_OUT/.config"
+          # CI speed only: debug info is not part of the ABI/vermagic.
+          bash "$KERNEL_SRC/scripts/config" --file "$KERNEL_OUT/.config" --disable DEBUG_INFO || true
+          "${MK[@]}" olddefconfig
+
+          grep -q '^CONFIG_MODVERSIONS=y' "$KERNEL_OUT/.config" || {
+            echo "::error::CONFIG_MODVERSIONS is not set"; exit 1; }
+          grep -q '^CONFIG_MODULES=y' "$KERNEL_OUT/.config" || {
+            echo "::error::CONFIG_MODULES is not set"; exit 1; }
+          LVAL=$(sed -n 's/^CONFIG_LOCALVERSION=//p' "$KERNEL_OUT/.config" | head -1)
+          if [ -n "$LVAL" ] && [ "$LVAL" != '""' ]; then
+            echo "::error::CONFIG_LOCALVERSION is '$LVAL', vermagic would be wrong"
+            exit 1
+          fi
+          HASH=$(sha256sum "$KERNEL_OUT/.config" | awk '{print $1}')
+          echo "config_hash=$HASH" >> "$GITHUB_OUTPUT"
+          echo "config sha256: $HASH"
+
+      # ---------------------------------------------------------------- #
+      # Module.symvers + modules_prepare                                  #
+      # ---------------------------------------------------------------- #
+      - name: Prepare headers and device-exact Module.symvers
+        run: |
+          set -euo pipefail
+          MK=(make -C "$KERNEL_SRC" O="$KERNEL_OUT" ARCH=arm64
+              CC=clang LD=ld.lld LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++
+              CROSS_COMPILE=aarch64-linux-gnu-
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+              CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+              LOCALVERSION="$KERNEL_LOCALVERSION"
+              KCFLAGS="-mno-outline-atomics -Wno-error")
+
+          [ -s "$DEVICE_SYMVERS" ] || {
+            echo "::error::device Module.symvers missing at $DEVICE_SYMVERS"; exit 1; }
+          cp -f "$DEVICE_SYMVERS" "$KERNEL_OUT/Module.symvers"
+
+          if [ "${FULL_KERNEL_BUILD:-false}" = "true" ]; then
+            echo "Full kernel build requested: regenerating Module.symvers"
+            rm -f "$KERNEL_OUT/Module.symvers"
+            "${MK[@]}" -j"$(nproc)" modules 2>&1 | tee "$DIAG_DIR/kernel-build.log"
+          else
+            "${MK[@]}" -j"$(nproc)" modules_prepare 2>&1 | tee "$DIAG_DIR/kernel-prepare.log"
+            # modules_prepare must not be allowed to blank the device CRCs
+            cp -f "$DEVICE_SYMVERS" "$KERNEL_OUT/Module.symvers"
+          fi
+
+          [ -s "$KERNEL_OUT/Module.symvers" ] || {
+            echo "::error::out/Module.symvers is missing or empty"; exit 1; }
+          grep -q 'module_layout' "$KERNEL_OUT/Module.symvers" || {
+            echo "::error::out/Module.symvers has no module_layout entry"; exit 1; }
+          echo "Module.symvers entries: $(wc -l < "$KERNEL_OUT/Module.symvers")"
+          grep 'module_layout' "$KERNEL_OUT/Module.symvers" | head -1
+
+          REL=$(cat "$KERNEL_OUT/include/config/kernel.release" 2>/dev/null || true)
+          echo "kernel.release=$REL"
+          [ "$REL" = "$EXPECTED_RELEASE" ] || {
+            echo "::error::kernel.release is '$REL', expected '$EXPECTED_RELEASE'"; exit 1; }
+        env:
+          FULL_KERNEL_BUILD: ${{ inputs.full_kernel_build }}
+
+      # ---------------------------------------------------------------- #
+      # Build paradise.ko                                                 #
+      # ---------------------------------------------------------------- #
+      - name: Build paradise.ko
+        run: |
+          set -euo pipefail
+          export PATH="$TC_DIR/bin:$PATH"
+          MK=(make -C "$KERNEL_SRC" O="$KERNEL_OUT" M="$MOD_DIR" ARCH=arm64
+              CC=clang LD=ld.lld LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++
+              CROSS_COMPILE=aarch64-linux-gnu-
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+              CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+              LOCALVERSION="$KERNEL_LOCALVERSION"
+              KCFLAGS=-mno-outline-atomics)
+          "${MK[@]}" clean >/dev/null 2>&1 || true
+          rm -f "$MOD_DIR/paradise.ko"
+          "${MK[@]}" modules 2>&1 | tee "$DIAG_DIR/module-build.log"
+          if grep -qE 'Symbol version dump .* is missing|has no CRC!|no symbol version|undefined!' "$DIAG_DIR/module-build.log"; then
+            echo "::error::modpost reported missing/empty symbol versions"
+            grep -nE 'Symbol version dump .* is missing|has no CRC!|no symbol version|undefined!' "$DIAG_DIR/module-build.log" | head -20
+            exit 1
+          fi
+          [ -s "$MOD_DIR/paradise.ko" ] || { echo "::error::paradise.ko not produced"; exit 1; }
+          ls -l "$MOD_DIR/paradise.ko"
+          # the device symvers must still be in place (modpost must not have replaced it)
+          grep -q 'module_layout' "$KERNEL_OUT/Module.symvers"
+
+      # ---------------------------------------------------------------- #
+      # Verify                                                            #
+      # ---------------------------------------------------------------- #
+      - name: Verify module (vermagic, symbols, CRCs, ABI)
+        run: |
+          set -euo pipefail
+          export PATH="$TC_DIR/bin:$PATH"
+          KO="$MOD_DIR/paradise.ko"
+          "$TC_DIR/bin/llvm-strip" --strip-debug "$KO" || true
+          VM=$(modinfo -F vermagic "$KO")
+          echo "vermagic: $VM"
+          [ "$VM" = "$EXPECTED_VERMAGIC" ] || {
+            echo "::error::vermagic mismatch: '$VM' != '$EXPECTED_VERMAGIC'"; exit 1; }
+          if modinfo -F vermagic "$KO" | grep -q 'Darknight-Darknight'; then
+            echo "::error::double -Darknight suffix in vermagic"; exit 1
+          fi
+          # unexported symbols must never be referenced (insmod would fail with err -2)
+          if (llvm-nm -u "$KO" || nm -u "$KO") | grep -qw 'kallsyms_lookup_name'; then
+            echo "::error::paradise.ko references kallsyms_lookup_name"; exit 1
+          fi
+          python3 paradise-port/tools/verify_module.py "$KO" "$DEVICE_SYMVERS" | tee verify-result.txt
+          grep -q '^RESULT: OK' verify-result.txt
+
+      # ---------------------------------------------------------------- #
+      # Loader + bundle                                                   #
+      # ---------------------------------------------------------------- #
+      - name: Generate paradise-loader.sh (module embedded)
+        run: |
+          set -euo pipefail
+          python3 paradise-port/tools/gen_loader.py "$MOD_DIR/paradise.ko" "$GITHUB_WORKSPACE/paradise-loader.sh"
+          chmod +x paradise-loader.sh
+          sh -n paradise-loader.sh
+          # payload round-trip check
+          LINE=$(awk '/^__PARADISE_PAYLOAD_BELOW__$/ { print NR + 1; exit }' paradise-loader.sh)
+          [ -n "$LINE" ] || { echo "::error::payload marker missing"; exit 1; }
+          tail -n +"$LINE" paradise-loader.sh | base64 -d > /tmp/payload-check.ko
+          cmp /tmp/payload-check.ko "$MOD_DIR/paradise.ko"
+          echo "loader payload verified"
+          ls -la paradise-loader.sh
+          sha256sum paradise-loader.sh "$MOD_DIR/paradise.ko"
+
+      - name: Package source bundle
+        run: |
+          set -euo pipefail
+          mkdir -p bundle
+          cp -a paradise-port/src bundle/src
+          cp -a paradise-port/tools bundle/tools
+          cp -a paradise-port/docs bundle/docs 2>/dev/null || true
+          cp paradise-port/README.md bundle/README.md 2>/dev/null || true
+          cp paradise-port/CHANGELOG.md bundle/CHANGELOG.md 2>/dev/null || true
+          cp paradise-loader.sh bundle/paradise-loader.sh
+          cp verify-result.txt bundle/verify-result.txt
+          mkdir -p bundle/.github/workflows
+          cp .github/workflows/build-paradise.yml bundle/.github/workflows/build-paradise.yml
+          rm -rf bundle/src/*.o bundle/src/.*.cmd bundle/src/Module.symvers bundle/src/Module.markers bundle/src/modules.order 2>/dev/null || true
+          cd bundle && zip -qr "$GITHUB_WORKSPACE/paradise-4.19.325-source-bundle.zip" . && cd ..
+          ls -la paradise-4.19.325-source-bundle.zip
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paradise-4.19.325
+          if-no-files-found: warn
+          path: |
+            rtdev_mod/paradise_4.19.325/paradise.ko
+            paradise-loader.sh
+            paradise-4.19.325-source-bundle.zip
+            verify-result.txt
+            diag/clang-version.txt
+            diag/module-build.log
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### paradise.ko — 4.19.325-Darknight"
+            echo ""
+            echo "- kernel.release: \`$(cat "$KERNEL_OUT/include/config/kernel.release" 2>/dev/null || echo n/a)\`"
+            echo "- vermagic: \`$(modinfo -F vermagic "$MOD_DIR/paradise.ko" 2>/dev/null || echo n/a)\`"
+            echo "- clang: \`$(grep -m1 clang "$DIAG_DIR/clang-version.txt" 2>/dev/null || echo n/a)\`"
+            echo "- module sha256: \`$(sha256sum "$MOD_DIR/paradise.ko" 2>/dev/null | awk '{print $1}')\`"
+            echo "- loader sha256: \`$(sha256sum paradise-loader.sh 2>/dev/null | awk '{print $1}')\`"
+          } >> "$GITHUB_STEP_SUMMARY"

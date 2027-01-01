@@ -27,6 +27,34 @@
 #define P_IOC_TOUCH_EVENT      0x4018571fu
 #define P_IOC_TOUCH_INIT3      0xc0105722u
 
+/*
+ * Official 5.10.252 touch commands (from its ioctl switch):
+ *   0x4008571e do_touch_init    { u32 w; u32 h; }              8 bytes
+ *   0x4010571f do_touch_event   { u32 slot; u32 x; u32 y; u32 state; }
+ *   0xc0205720 do_touch_destroy no argument
+ */
+#define P_IOC_TOUCH_INIT       0x4008571eu
+#define P_IOC_TOUCH_DESTROY    0xc0205720u
+
+/*
+ * Command words that exist in the official 5.10.252 module but are not part
+ * of the libparadise_api.a wrapper table above.  They are dispatched in
+ * addition to the lib table so panels built against the official driver work
+ * unchanged.  Recovered from the 5.10.252 module's ioctl switch:
+ *   0xc008570e -> do_hide_process(8)
+ *   0xc2045716 -> do_hide_path(516)
+ *   0x4010571f -> do_touch_event(16)   (older 16-byte form)
+ *   0x80885721 -> touch_get_status(136)
+ */
+#define P_IOC_HIDE_PROCESS     0xc008570eu
+#define P_IOC_HIDE_PATH        0xc2045716u
+#define P_IOC_TOUCH_EVENT_16   0x4010571fu
+#define P_IOC_TOUCH_STATUS     0x80885721u
+
+#define P_HIDE_PROC_MAX        8
+#define P_HIDE_PATH_MAX        8
+#define P_HIDE_PATH_LEN        512
+
 #define P_IOC_HWBP_SET         0xc1985728u
 #define P_IOC_HWBP_REMOVE      0xc0045729u
 #define P_IOC_HWBP_GET_CONFIG  0xc198572au
@@ -433,6 +461,12 @@ struct p_bind_key_req {
 };
 
 /* --- touch --- */
+/* Official 5.10 init (0x4008571e): screen dimensions. */
+struct p_touch_init_req {
+	__u32 w;
+	__u32 h;
+};
+
 struct p_touch_init2_req {
 	__u32 max_x;
 	__u32 max_y;
@@ -451,6 +485,34 @@ struct p_touch_event_req {
 	__u32 y;
 	__u32 mask;
 	__u32 pad;
+};
+
+/*
+ * Official 5.10 16-byte touch event form (0x4010571f), layout recovered from
+ * do_touch_event(): slot index (0..9), x, y, state (0 = release, !=0 = down).
+ */
+struct p_touch_event16_req {
+	__u32 slot;
+	__u32 x;
+	__u32 y;
+	__u32 state;
+};
+
+/* P_IOC_HIDE_PROCESS (0xc008570e): enable != 0 hides, 0 unhides. */
+struct p_hide_process_req {
+	__u32 pid;
+	__u32 enable;
+};
+
+/* P_IOC_HIDE_PATH (0xc2045716): enable != 0 hides, 0 unhides. */
+struct p_hide_path_req {
+	char path[P_HIDE_PATH_LEN];
+	__u32 enable;
+};
+
+/* P_IOC_TOUCH_STATUS (0x80885721): opaque 136-byte status block. */
+struct p_touch_status {
+	u8 raw[136];
 };
 
 /* --- IPI --- */
@@ -529,6 +591,12 @@ P_ASSERT_SIZE(p_module_req, 288);
 P_ASSERT_SIZE(p_list_proc_req, 24);
 P_ASSERT_SIZE(p_pac_key_req, 32);
 P_ASSERT_SIZE(p_touch_event_req, 24);
+P_ASSERT_SIZE(p_touch_event16_req, 16);
+P_ASSERT_SIZE(p_touch_init_req, 8);
+P_ASSERT_OFF(p_touch_event16_req, state, 12);
+P_ASSERT_SIZE(p_hide_process_req, 8);
+P_ASSERT_SIZE(p_hide_path_req, 516);
+P_ASSERT_SIZE(p_touch_status, 136);
 P_ASSERT_SIZE(p_touch_init3_req, 16);
 P_ASSERT_SIZE(p_ipi_read_regs_req, 288);
 P_ASSERT_SIZE(p_ipi_read_fp_req, 832);

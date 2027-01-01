@@ -23,6 +23,7 @@
 #include <asm/barrier.h>
 #include <asm/ptrace.h>
 #include <asm/processor.h>
+#include <asm/memory.h>
 
 #include "p_drv.h"
 
@@ -50,10 +51,14 @@ void p_task_put(struct task_struct *t)
 /* ------------------------------------------------------------------ */
 /* find process by name                                                */
 /* ------------------------------------------------------------------ */
+/* defined in the memory-transfer section below */
+static u64 p_va_to_pa(struct mm_struct *mm, u64 va, u64 *avail);
+static int p_mm_read(struct mm_struct *mm, u64 addr, void *dst, u64 size);
+
 static bool p_task_name_match(struct task_struct *t, const char *name)
 {
 	char buf[256];
-	int n;
+	struct mm_struct *mm;
 	char *base;
 
 	if (!strcmp(t->comm, name))
@@ -61,10 +66,27 @@ static bool p_task_name_match(struct task_struct *t, const char *name)
 	if (!t->mm)
 		return false;
 
-	n = access_process_vm(t, t->mm->arg_start, buf, sizeof(buf) - 1, 0);
-	if (n <= 0)
+	mm = get_task_mm(t);
+	if (!mm)
 		return false;
-	buf[n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1] = 0;
+	{
+		unsigned long a_start = mm->arg_start;
+		unsigned long a_end = mm->arg_end;
+		size_t alen = (a_end > a_start) ? (a_end - a_start) : 0;
+
+		if (!alen) {
+			mmput(mm);
+			return false;
+		}
+		if (alen > sizeof(buf) - 1)
+			alen = sizeof(buf) - 1;
+		if (p_mm_read(mm, a_start, buf, alen)) {
+			mmput(mm);
+			return false;
+		}
+		buf[alen] = 0;
+	}
+	mmput(mm);
 	base = strrchr(buf, '/');
 	base = base ? base + 1 : buf;
 	return strcmp(base, name) == 0;
@@ -153,11 +175,124 @@ long p_h_module_bounds(unsigned long arg)
 }
 
 /* ------------------------------------------------------------------ */
+/* page-table walk: user VA -> physical page (no faults, no GUP)       */
+/* ------------------------------------------------------------------ */
+/*
+ * The official 5.10 module never goes through the kernel's process-VM
+ * accessors (they force-fault pages in),
+ * change residency/accessed bits and trip guard/trap pages - all of which
+ * the anti-cheat watches.  We do what the official driver does instead:
+ * follow_pte_pmd() under mm->mmap_sem (read), translate the PFN through
+ * the linear map, and plain memcpy.
+ *
+ * Unmapped, swapped, PROT_NONE and non-RAM pages are simply refused; we
+ * never fault anything in.
+ *
+ * Returns the physical address backing @va and the number of bytes left in
+ * the mapped page/huge page, or ~0ULL when there is no usable mapping.
+ */
+static u64 p_va_to_pa(struct mm_struct *mm, u64 va, u64 *avail)
+{
+	pte_t *pte = NULL;
+	pmd_t *pmd = NULL;
+	spinlock_t *ptl = NULL;
+	u64 pfn;
+
+	/* 4.19.325-Darknight carries the 6-arg follow_pte_pmd (range ptr). */
+	if (follow_pte_pmd(mm, (unsigned long)va, NULL, &pte, &pmd, &ptl))
+		return ~0ULL;
+
+	if (pte) {
+		pte_t v = *pte;
+
+		pte_unmap_unlock(pte, ptl);
+		if (!(pte_val(v) & PTE_VALID) || (pte_val(v) & PTE_PROT_NONE))
+			return ~0ULL;
+		pfn = pte_pfn(v);
+		if (!pfn_valid(pfn))
+			return ~0ULL;
+		*avail = PAGE_SIZE - (va & ~PAGE_MASK);
+		return (pfn << PAGE_SHIFT) + (va & ~PAGE_MASK);
+	}
+
+	if (pmd) {
+		pmd_t v = *pmd;
+
+		spin_unlock(ptl);
+		if (!(pmd_val(v) & PTE_VALID) || (pmd_val(v) & PTE_PROT_NONE))
+			return ~0ULL;
+		pfn = pmd_pfn(v);
+		if (!pfn_valid(pfn))
+			return ~0ULL;
+		*avail = PMD_SIZE - (va & ~PMD_MASK);
+		return (pfn << PAGE_SHIFT) + (va & ~PMD_MASK);
+	}
+	return ~0ULL;
+}
+
+static int p_mm_read(struct mm_struct *mm, u64 addr, void *dst, u64 size)
+{
+	u64 done = 0;
+
+	while (done < size) {
+		u64 avail = 0, pa, n;
+
+		down_read(&mm->mmap_sem);
+		pa = p_va_to_pa(mm, addr + done, &avail);
+		up_read(&mm->mmap_sem);
+		if (pa == ~0ULL)
+			return -EIO;
+		n = min_t(u64, avail, size - done);
+		memcpy((u8 *)dst + done, __va(pa), n);
+		done += n;
+	}
+	return 0;
+}
+
+static int p_mm_write(struct mm_struct *mm, u64 addr, const void *src, u64 size)
+{
+	u64 done = 0;
+
+	while (done < size) {
+		u64 avail = 0, pa, n;
+
+		down_read(&mm->mmap_sem);
+		pa = p_va_to_pa(mm, addr + done, &avail);
+		up_read(&mm->mmap_sem);
+		if (pa == ~0ULL)
+			return -EIO;
+		n = min_t(u64, avail, size - done);
+		memcpy(__va(pa), (const u8 *)src + done, n);
+		done += n;
+	}
+	return 0;
+}
+
+/* Take a reference on the struct page backing @va, without faulting. */
+struct page *p_mm_get_page(struct mm_struct *mm, u64 va)
+{
+	u64 avail = 0, pa;
+	struct page *page;
+
+	down_read(&mm->mmap_sem);
+	pa = p_va_to_pa(mm, va, &avail);
+	up_read(&mm->mmap_sem);
+	if (pa == ~0ULL)
+		return NULL;
+	page = pfn_to_page(pa >> PAGE_SHIFT);
+	if (!page)
+		return NULL;
+	get_page(page);
+	return page;
+}
+
+/* ------------------------------------------------------------------ */
 /* raw read / write                                                    */
 /* ------------------------------------------------------------------ */
 static long p_mem_xfer(u32 pid, u64 addr, u64 ubuf, u64 size, bool write)
 {
 	struct task_struct *task;
+	struct mm_struct *mm;
 	void *kbuf;
 	u64 done = 0;
 	int ret = 0;
@@ -171,45 +306,39 @@ static long p_mem_xfer(u32 pid, u64 addr, u64 ubuf, u64 size, bool write)
 	task = p_task_get(pid);
 	if (!task)
 		return -ESRCH;
+	mm = get_task_mm(task);
+	p_task_put(task);
+	if (!mm)
+		return -ESRCH;
 
 	kbuf = kmalloc(chunk, GFP_KERNEL);
 	if (!kbuf) {
-		p_task_put(task);
+		mmput(mm);
 		return -ENOMEM;
 	}
 
 	while (done < size) {
 		size_t n = min_t(u64, chunk, size - done);
-		int got;
 
 		if (write) {
 			if (copy_from_user(kbuf, (void __user *)(ubuf + done), n)) {
 				ret = -EFAULT;
 				break;
 			}
-			got = access_process_vm(task, addr + done, kbuf, n,
-						FOLL_FORCE | FOLL_WRITE);
+			ret = p_mm_write(mm, addr + done, kbuf, n);
 		} else {
-			got = access_process_vm(task, addr + done, kbuf, n,
-						FOLL_FORCE);
-		}
-		if (got <= 0) {
-			ret = -EIO;
-			break;
-		}
-		if (!write) {
-			if (copy_to_user((void __user *)(ubuf + done), kbuf, got)) {
+			ret = p_mm_read(mm, addr + done, kbuf, n);
+			if (!ret &&
+			    copy_to_user((void __user *)(ubuf + done), kbuf, n))
 				ret = -EFAULT;
-				break;
-			}
 		}
-		done += got;
-		if ((size_t)got < n)
+		if (ret)
 			break;
+		done += n;
 	}
 
 	kfree(kbuf);
-	p_task_put(task);
+	mmput(mm);
 	if (ret)
 		return ret;
 	return done == size ? 0 : -EIO;
@@ -238,6 +367,7 @@ long p_h_read_batch(unsigned long arg)
 	struct p_batch_req req;
 	struct p_batch_item *items = NULL;
 	struct task_struct *task;
+	struct mm_struct *mm;
 	u8 *tmp = NULL;
 	u64 total = 0;
 	u32 i;
@@ -276,25 +406,30 @@ long p_h_read_batch(unsigned long arg)
 		ret = -ESRCH;
 		goto out;
 	}
+	mm = get_task_mm(task);
+	p_task_put(task);
+	if (!mm) {
+		ret = -ESRCH;
+		goto out;
+	}
 
 	tmp = kzalloc(total, GFP_KERNEL);
 	if (!tmp) {
 		ret = -ENOMEM;
-		p_task_put(task);
+		mmput(mm);
 		goto out;
 	}
 
 	total = 0;
 	for (i = 0; i < req.count; i++) {
-		int got = access_process_vm(task, items[i].addr, tmp + total,
-					    items[i].size, FOLL_FORCE);
-		if (got != (int)items[i].size) {
+		if (p_mm_read(mm, items[i].addr, tmp + total,
+			      items[i].size)) {
 			ret = -EIO;
 			break;
 		}
 		total += items[i].size;
 	}
-	p_task_put(task);
+	mmput(mm);
 	if (!ret && copy_to_user((void __user *)req.buf, tmp, total))
 		ret = -EFAULT;
 	kfree(tmp);
@@ -680,7 +815,6 @@ void p_record_capture(struct p_bp_record *rec, const struct pt_regs *regs,
 void p_record_apply_mask(struct p_bp_record *rec, struct pt_regs *regs)
 {
 	struct user_fpsimd_state *fp = &current->thread.uw.fpsimd_state;
-	bool wrote_fp = false;
 	int f;
 
 	for (f = 0; f < P_BP_MASK_FIELDS; f++) {
@@ -688,15 +822,8 @@ void p_record_apply_mask(struct p_bp_record *rec, struct pt_regs *regs)
 
 		if (op == P_BP_OP_READ)
 			p_field_store(rec, regs, fp, f);
-		else if (op == P_BP_OP_WRITE) {
+		else if (op == P_BP_OP_WRITE)
 			p_field_apply(rec, regs, fp, f);
-			if (f >= P_BP_MFIELD_FPCR)
-				wrote_fp = true;
-		}
-	}
-	if (wrote_fp) {
-		current->thread.fpsimd_cpu = NR_CPUS;
-		set_thread_flag(TIF_FOREIGN_FPSTATE);
 	}
 }
 

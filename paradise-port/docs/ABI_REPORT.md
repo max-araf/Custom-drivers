@@ -219,3 +219,33 @@ With `CONFIG_VMAP_STACK=y` that pointer is a vmalloc address (below
 * Both run from a delayed workqueue 300 ms after `init_module` returns so the
   insmod syscall completes before the unlink.
 * Zero `printk`/`pr_*` in the module, zero `EXPORT_SYMBOL`.
+
+
+---
+
+## 8. Official 5.10 command words added in the stealth pass
+
+Disassembly of `paradise_anon_ioctl` (0x3e88) in the 5.10.252 module yields
+four commands that are **not** in `libparadise_api.a`'s table.  They are
+dispatched in addition (all numbers are full 32-bit ioctl words, so they do
+not collide with the lib table):
+
+| Command | 5.10 handler | Layout |
+|---|---|---|
+| `0xc008570e` | `do_hide_process` | 8 bytes: `u32 pid; u32 enable;` (enable!=0 hide, 0 unhide; 8 slots) |
+| `0xc2045716` | `do_hide_path` | 516 bytes: `char path[512]; u32 enable;` (tmpfs over-mount `size=0,mode=0555`) |
+| `0x4010571f` | `do_touch_event` (16-byte form) | `u64 cmd; u32 x; u32 y;` |
+| `0x80885721` | touch status | 136-byte opaque status block |
+
+`0xc0385716` (gyro_pulse) and `0xc2045716` (hide_path) differ in the `_IOC_SIZE`
+bits only, so both coexist in the switch.
+
+### 4.19 implementations
+
+* hide_process / filldir64: kprobe on `filldir64`, pre-handler swaps
+  `ctx->actor`, wrapper filters numeric `DT_DIR` names against the 8 hidden
+  pids, then calls the resolved `filldir64`.
+* hide_path: `ksys_mount`/`ksys_umount` (resolved via kallsyms) under
+  `set_fs(KERNEL_DS)` — 4.19 has no `path_mount`/`path_umount`.
+* taint: `tainted_mask` cleared through `kallsyms_lookup_name()` resolved
+  once at init (kprobe lookup cannot reach data symbols).

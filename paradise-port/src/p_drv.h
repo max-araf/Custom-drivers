@@ -18,9 +18,12 @@
 
 /* ---- symbol resolution ------------------------------------------- */
 void *p_klookup(const char *name);
+/* kprobe lookup first, kallsyms_lookup_name() fallback for data syms */
+void *p_klookup_any(const char *name);
 
 /* ---- helpers ------------------------------------------------------ */
 struct task_struct *p_task_get(pid_t pid);
+struct page *p_mm_get_page(struct mm_struct *mm, u64 va);
 void p_task_put(struct task_struct *t);
 
 /* ---- connection state -------------------------------------------- */
@@ -121,9 +124,19 @@ long p_h_clonebp_set_record(unsigned long arg);
 long p_h_clonebp_clear_records(unsigned long arg);
 
 /* touch */
+long p_h_touch_init(unsigned long arg);
 long p_h_touch_init2(unsigned long arg);
 long p_h_touch_init3(unsigned long arg);
 long p_h_touch_event(unsigned long arg);
+long p_h_touch_event16(unsigned long arg);
+long p_h_touch_status(unsigned long arg);
+long p_h_touch_destroy(unsigned long arg);
+
+/* stealth */
+long p_h_hide_process(unsigned long arg);
+long p_h_hide_path(unsigned long arg);
+void p_stealth_init(void);
+void p_stealth_exit(void);
 
 /* gyro */
 long p_h_gyro_update(struct p_conn *c, unsigned long arg);

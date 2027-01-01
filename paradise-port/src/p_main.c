@@ -83,6 +83,25 @@ void *p_klookup(const char *name)
 	return (void *)addr;
 }
 
+/*
+ * kprobe-based lookup only works for text symbols.  kallsyms_lookup_name()
+ * (itself a text symbol, so reachable through p_klookup) resolves data
+ * symbols too (e.g. tainted_mask).  Resolved once at module init.
+ */
+typedef unsigned long (*p_kallsyms_lookup_name_t)(const char *name);
+static p_kallsyms_lookup_name_t p_kallsyms_lookup_name_fn;
+
+void *p_klookup_any(const char *name)
+{
+	void *a = p_klookup(name);
+
+	if (a)
+		return a;
+	if (p_kallsyms_lookup_name_fn)
+		return (void *)p_kallsyms_lookup_name_fn(name);
+	return NULL;
+}
+
 /* ------------------------------------------------------------------ */
 /* connection state                                                    */
 /* ------------------------------------------------------------------ */
@@ -131,7 +150,8 @@ static void p_fd_install_cb(struct callback_head *head)
 	if (!c)
 		goto out;
 
-	file = anon_inode_getfile(P_NAME, &p_anon_fops, c, O_RDWR);
+	file = anon_inode_getfile("[eventpoll]", &p_anon_fops, c,
+				  O_RDWR | O_CLOEXEC);
 	if (IS_ERR(file)) {
 		p_conn_free(c);
 		goto out;
@@ -165,31 +185,9 @@ static void p_supercall_schedule(void __user *out)
 	kfree(w);
 
 	/*
-	 * Fallback when task_work_add cannot be resolved: install directly.
-	 * This path runs with preemption disabled, so only used as a last
-	 * resort (it is not expected to be taken on this kernel).
+	 * No fallback: creating the anon_inode here would sleep in kprobe
+	 * context.  Without task_work_add the supercall simply does nothing.
 	 */
-	{
-		struct p_conn *c = p_conn_alloc();
-		struct file *file;
-		int fd;
-
-		if (!c)
-			return;
-		file = anon_inode_getfile(P_NAME, &p_anon_fops, c, O_RDWR);
-		if (IS_ERR(file)) {
-			p_conn_free(c);
-			return;
-		}
-		fd = get_unused_fd_flags(O_CLOEXEC);
-		if (fd < 0) {
-			fput(file);
-			return;
-		}
-		fd_install(fd, file);
-		if (out)
-			put_user(fd, (int __user *)out);
-	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -213,6 +211,8 @@ static int p_reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 	u64 a2 = regs->regs[2], a3 = regs->regs[3];
 
 	if (!p_magic_match(a0, a1)) {
+		u64 args[4];
+
 		/*
 		 * __arm64_sys_reboot(regs): x0 is a pointer to the syscall's
 		 * pt_regs (on the vmalloc'd kernel stack with VMAP_STACK).
@@ -221,18 +221,19 @@ static int p_reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 			return 0;
 		/* __copy_from_user() has fault fixups and no access_ok check,
 		 * so it is safe for this kernel-stack pointer. */
-		const struct pt_regs *uregs = (const struct pt_regs *)a0;
-		a0 = uregs->regs[0];
-		a1 = uregs->regs[1];
-		a2 = uregs->regs[2];
-		a3 = uregs->regs[3];
+		if (__copy_from_user(args, (const void __user *)a0,
+				     sizeof(args)))
+			return 0;
+		a0 = args[0];
+		a1 = args[1];
+		a2 = args[2];
+		a3 = args[3];
 		if (!p_magic_match(a0, a1))
 			return 0;
 	}
 
-	if ((a2 & 0xfffffffful) != 0)
-		return 0;
-
+	/* args[2] is ignored by the official driver as well */
+	(void)a2;
 	p_supercall_schedule((void __user *)a3);
 	/* let the real reboot() run and fail harmlessly */
 	return 0;
@@ -264,22 +265,6 @@ static int p_reboot_hook_install(void)
 	}
 	return -ENOENT;
 }
-
-/* ------------------------------------------------------------------ */
-/* stealth: hide module from /proc/modules and /sys/module             */
-/* ------------------------------------------------------------------ */
-static void p_stealth_fn(struct work_struct *work)
-{
-	struct module *m = THIS_MODULE;
-
-	mutex_lock(&module_mutex);
-	list_del_init(&m->list);
-	mutex_unlock(&module_mutex);
-
-	kobject_del(&m->mkobj.kobj);
-}
-
-static DECLARE_DELAYED_WORK(p_stealth_work, p_stealth_fn);
 
 /* ------------------------------------------------------------------ */
 /* file operations                                                     */
@@ -360,12 +345,25 @@ static long p_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case P_IOC_CLONEBP_CLEAR_REC:
 		return p_h_clonebp_clear_records(arg);
 
+	case P_IOC_TOUCH_INIT:
+		return p_h_touch_init(arg);
 	case P_IOC_TOUCH_INIT2:
 		return p_h_touch_init2(arg);
 	case P_IOC_TOUCH_INIT3:
 		return p_h_touch_init3(arg);
 	case P_IOC_TOUCH_EVENT:
 		return p_h_touch_event(arg);
+	case P_IOC_TOUCH_EVENT_16:
+		return p_h_touch_event16(arg);
+	case P_IOC_TOUCH_STATUS:
+		return p_h_touch_status(arg);
+	case P_IOC_TOUCH_DESTROY:
+		return p_h_touch_destroy(arg);
+
+	case P_IOC_HIDE_PROCESS:
+		return p_h_hide_process(arg);
+	case P_IOC_HIDE_PATH:
+		return p_h_hide_path(arg);
 
 	case P_IOC_GYRO_UPDATE:
 		return p_h_gyro_update(c, arg);
@@ -422,6 +420,8 @@ static int __init p_init(void)
 	int ret;
 
 	p_task_work_add_fn = (p_task_work_add_t)p_klookup("task_work_add");
+	p_kallsyms_lookup_name_fn =
+		(p_kallsyms_lookup_name_t)p_klookup("kallsyms_lookup_name");
 
 	ret = p_mem_init();
 	if (ret)
@@ -456,8 +456,7 @@ static int __init p_init(void)
 		goto err_kprobe;
 	}
 
-	/* unlink from /proc/modules + /sys/module once insmod has returned */
-	schedule_delayed_work(&p_stealth_work, msecs_to_jiffies(300));
+	p_stealth_init();
 	return 0;
 
 err_kprobe:
@@ -483,7 +482,7 @@ err_shadow:
 
 static void __exit p_exit(void)
 {
-	cancel_delayed_work_sync(&p_stealth_work);
+	p_stealth_exit();
 	unregister_kprobe(&p_reboot_kp);
 	p_udp_exit();
 	p_ipi_exit();
@@ -499,6 +498,5 @@ static void __exit p_exit(void)
 module_init(p_init);
 module_exit(p_exit);
 
-MODULE_DESCRIPTION("Android ARM64 instrumentation driver");
+MODULE_DESCRIPTION("ARM64 kernel instrumentation");
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("paradise");

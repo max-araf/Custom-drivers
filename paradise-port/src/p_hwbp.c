@@ -49,12 +49,6 @@
 #include "p_drv.h"
 
 #define P_HW_MAX_SLOTS		512
-/* Safety net: if a main-thread execute point never fires, extend it to the
- * other threads of the process - but only to a small, bounded set, never to
- * the whole 100+ thread process. */
-#define P_HW_PROMOTE_CAP	24
-#define P_HW_PROMOTE_TRIES	3
-#define P_HW_PROMOTE_DELAY_MS	500
 
 struct p_hw_slot {
 	struct perf_event *perf;
@@ -63,7 +57,6 @@ struct p_hw_slot {
 
 struct p_hw_point {
 	bool active;
-	bool promoted;
 	atomic_t users;		/* overflow handlers in flight */
 	atomic_t hits;		/* total overflow hits */
 	struct p_bp_point cfg;
@@ -77,8 +70,6 @@ static struct p_hw_point p_hw[P_BP_MAX_POINTS];
 static DEFINE_MUTEX(p_hw_mutex);
 static DEFINE_SPINLOCK(p_hw_slot_lock);
 static int p_hw_tgid;
-static unsigned int p_hw_promote_tries;
-static struct delayed_work p_hw_promote_work;
 
 static struct kprobe p_kp_wakeup;
 static struct kprobe p_kp_exit;
@@ -101,7 +92,7 @@ static void p_hw_handler(struct perf_event *bp, struct perf_sample_data *data,
 	if (!st)
 		return;
 	/* Teardown in progress (or done): never touch this point again. */
-	if (!READ_ONCE(st->active) || !atomic_inc_not_zero(&st->users))
+	if (!atomic_inc_not_zero(&st->users))
 		return;
 
 	atomic_inc(&st->hits);
@@ -169,13 +160,9 @@ static bool p_hw_task_ok(struct task_struct *t)
 
 static bool p_hw_want_thread(const struct p_hw_point *pt, struct task_struct *t)
 {
-	if (pt->promoted)
-		return true;
 	switch (pt->cfg.scope) {
 	case P_BP_MAIN_THREAD:
-		return t->pid == t->tgid ||
-		       !strncmp(t->comm, "UnityMain", 9) ||
-		       !strncmp(t->comm, "GameThread", 10);
+		return t->pid == t->tgid;
 	case P_BP_OTHER_THREADS:
 		return t->pid != t->tgid;
 	case P_BP_ALL_THREADS:
@@ -309,8 +296,9 @@ static void p_hw_teardown_point(struct p_hw_point *pt)
 	unsigned long flags;
 	int i, j;
 
-	WRITE_ONCE(pt->active, false);
-	pt->promoted = false;
+	pt->active = false;
+	/* Close the gate: handlers that have not entered yet will bail out. */
+	atomic_set(&pt->users, 0);
 
 	for (j = 0; j < P_HW_MAX_SLOTS; j++) {
 		struct perf_event *perf;
@@ -335,9 +323,7 @@ static void p_hw_teardown_point(struct p_hw_point *pt)
 	}
 
 	/* Drain handlers that already entered before the gate closed. */
-	if (atomic_read(&pt->users) > 0)
-		atomic_dec(&pt->users);
-	for (i = 0; i < 1000 && atomic_read(&pt->users) > 0; i++)
+	for (i = 0; i < 1000 && atomic_read(&pt->users); i++)
 		msleep(1);
 
 	if (pt->records) {
@@ -422,55 +408,6 @@ static int p_hw_perf_exit_pre(struct kprobe *kp, struct pt_regs *regs)
 }
 
 /* ------------------------------------------------------------------ */
-/* bounded scope promotion (safety net)                                */
-/* ------------------------------------------------------------------ */
-/*
- * A scope=MAIN_THREAD execute point is attached to the thread-group leader
- * only.  If the hooked function turns out to be called from a worker thread
- * the point never fires; in that case - and only then - the point is
- * extended to a bounded set of the process' other threads.
- */
-static void p_hw_promote_fn(struct work_struct *work)
-{
-	struct task_struct *leader;
-	int i, promoted = 0;
-
-	mutex_lock(&p_hw_mutex);
-	if (!p_hw_tgid) {
-		mutex_unlock(&p_hw_mutex);
-		return;
-	}
-
-	leader = p_task_get(p_hw_tgid);
-	if (!leader) {
-		mutex_unlock(&p_hw_mutex);
-		return;
-	}
-
-	for (i = 0; i < P_BP_MAX_POINTS; i++) {
-		struct p_hw_point *pt = &p_hw[i];
-
-		if (!pt->active || pt->promoted ||
-		    pt->cfg.scope != P_BP_MAIN_THREAD ||
-		    pt->cfg.type != P_BP_EXECUTE)
-			continue;
-		if (atomic_read(&pt->hits))
-			continue;	/* the leader is hitting: nothing to do */
-
-		pt->promoted = true;
-		p_hw_attach_threads(pt, leader, P_HW_PROMOTE_CAP, true);
-		promoted++;
-	}
-	p_task_put(leader);
-
-	if (promoted && ++p_hw_promote_tries < P_HW_PROMOTE_TRIES)
-		schedule_delayed_work(&p_hw_promote_work,
-				      msecs_to_jiffies(P_HW_PROMOTE_DELAY_MS));
-
-	mutex_unlock(&p_hw_mutex);
-}
-
-/* ------------------------------------------------------------------ */
 /* ioctls                                                              */
 /* ------------------------------------------------------------------ */
 long p_h_hwbp_set(unsigned long arg)
@@ -478,31 +415,20 @@ long p_h_hwbp_set(unsigned long arg)
 	struct p_bp_set_req req;
 	struct task_struct *task;
 	u32 i;
-	int ret = 0, armed = 0, need_promote = 0;
+	int ret = 0, armed = 0;
 
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
 	if (req.point_count == 0 || req.point_count > P_BP_MAX_POINTS)
 		return -EINVAL;
 
-	/* Auto-detect 16-byte header padding (struct p_bp_config layout: offset 24) */
-	if (req.points[0].address < 0x10000ULL) {
-		const struct p_bp_point *p24 =
-			(const struct p_bp_point *)((const u8 *)&req + 24);
-		if (p24->address >= 0x10000ULL)
-			memmove(req.points, p24, sizeof(req) - 24);
-	}
-
 	task = p_task_get(req.tgid);
 	if (!task)
 		return -ESRCH;
 
-	cancel_delayed_work_sync(&p_hw_promote_work);
-
 	mutex_lock(&p_hw_mutex);
 	p_hw_remove_all();
 	p_hw_tgid = 0;
-	p_hw_promote_tries = 0;
 
 	for (i = 0; i < req.point_count; i++) {
 		struct p_bp_point *pc = &req.points[i];
@@ -535,7 +461,6 @@ long p_h_hwbp_set(unsigned long arg)
 		atomic_set(&pt->users, 1);	/* gate open */
 		pt->cfg = *pc;
 		pt->count = 0;
-		pt->promoted = false;
 		pt->active = true;
 
 		ret = p_hw_attach_threads(pt, task, P_HW_MAX_SLOTS, false);
@@ -549,17 +474,10 @@ long p_h_hwbp_set(unsigned long arg)
 			continue;
 		}
 		armed++;
-		if (pc->scope == P_BP_MAIN_THREAD &&
-		    pc->type == P_BP_EXECUTE)
-			need_promote = 1;
 	}
 	p_hw_tgid = armed ? req.tgid : 0;
 	mutex_unlock(&p_hw_mutex);
 	p_task_put(task);
-
-	if (need_promote)
-		schedule_delayed_work(&p_hw_promote_work,
-				      msecs_to_jiffies(P_HW_PROMOTE_DELAY_MS));
 
 	if (!armed)
 		return ret ? ret : -ENOSPC;
@@ -568,7 +486,6 @@ long p_h_hwbp_set(unsigned long arg)
 
 long p_h_hwbp_remove(unsigned long arg)
 {
-	cancel_delayed_work_sync(&p_hw_promote_work);
 	mutex_lock(&p_hw_mutex);
 	p_hw_remove_all();
 	p_hw_tgid = 0;
@@ -724,7 +641,6 @@ long p_h_hwbp_clear_records(unsigned long arg)
 int p_hwbp_init(void)
 {
 	memset(p_hw, 0, sizeof(p_hw));
-	INIT_DELAYED_WORK(&p_hw_promote_work, p_hw_promote_fn);
 
 	memset(&p_kp_wakeup, 0, sizeof(p_kp_wakeup));
 	p_kp_wakeup.symbol_name = "wake_up_new_task";
@@ -745,7 +661,6 @@ int p_hwbp_init(void)
 
 void p_hwbp_exit(void)
 {
-	cancel_delayed_work_sync(&p_hw_promote_work);
 	if (p_hw_kp_wakeup_ok)
 		unregister_kprobe(&p_kp_wakeup);
 	if (p_hw_kp_exit_ok)

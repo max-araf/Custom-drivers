@@ -42,10 +42,7 @@ static bool p_eng_want_thread(struct p_eng *e, const struct p_bp_point *cfg,
 		return false;
 	switch (cfg->scope) {
 	case P_BP_MAIN_THREAD:
-		return e->is_clone ? (t->pid == e->tid) :
-		       (t->pid == t->tgid ||
-			!strncmp(t->comm, "UnityMain", 9) ||
-			!strncmp(t->comm, "GameThread", 10));
+		return e->is_clone ? (t->pid == e->tid) : (t->pid == t->tgid);
 	case P_BP_OTHER_THREADS:
 		return t->pid != t->tgid;
 	case P_BP_ALL_THREADS:
@@ -125,7 +122,7 @@ static void p_eng_handler(struct perf_event *bp, struct perf_sample_data *data,
 
 	if (!pt)
 		return;
-	if (!READ_ONCE(pt->active) || !atomic_inc_not_zero(&pt->users))
+	if (!atomic_inc_not_zero(&pt->users))
 		return;
 
 	e = pt->eng;
@@ -197,7 +194,8 @@ static void p_eng_teardown_point(struct p_eng_point *pt)
 	unsigned long flags;
 	int i, j;
 
-	WRITE_ONCE(pt->active, false);
+	pt->active = false;
+	atomic_set(&pt->users, 0);
 
 	for (j = 0; j < P_ENG_MAX_SLOTS; j++) {
 		struct perf_event *perf;
@@ -218,9 +216,7 @@ static void p_eng_teardown_point(struct p_eng_point *pt)
 	}
 	pt->nperf = 0;
 
-	if (atomic_read(&pt->users) > 0)
-		atomic_dec(&pt->users);
-	for (i = 0; i < 1000 && atomic_read(&pt->users) > 0; i++)
+	for (i = 0; i < 1000 && atomic_read(&pt->users); i++)
 		msleep(1);
 
 	if (pt->records) {
@@ -301,14 +297,6 @@ long p_eng_set(struct p_eng *e, unsigned long arg)
 		return -EFAULT;
 	if (req.point_count == 0 || req.point_count > P_BP_MAX_POINTS)
 		return -EINVAL;
-
-	/* Auto-detect 16-byte header padding (struct p_bp_config layout: offset 24) */
-	if (req.points[0].address < 0x10000ULL) {
-		const struct p_bp_point *p24 =
-			(const struct p_bp_point *)((const u8 *)&req + 24);
-		if (p24->address >= 0x10000ULL)
-			memmove(req.points, p24, sizeof(req) - 24);
-	}
 
 	task = p_task_get(req.tgid);
 	if (!task)

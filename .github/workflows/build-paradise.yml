@@ -77,9 +77,16 @@ jobs:
 
     steps:
       - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          clean: true
+
+      - name: Static source checks (stealth hard rules)
         run: |
-          rm -rf ./* ./.[!.]* ./..?* 2>/dev/null || true
-          git clone --depth=1 --branch "${GITHUB_REF_NAME:-main}" "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" .
+          set -euo pipefail
+          python3 paradise-port/tools/verify_source.py | tee source-verify.txt
+          grep -q '^SOURCE_VERIFY OK' source-verify.txt
 
       - name: Free disk space
         run: |
@@ -209,6 +216,11 @@ jobs:
           echo "kernel version: $V"
           [ "$V" = "4.19.325" ] || { echo "::error::kernel is $V, expected 4.19.325"; exit 1; }
           ls "$KERNEL_SRC/arch/arm64/configs" | head -20
+
+      - name: Kernel tree compatibility fix (missing struct bpf_map_memory)
+        run: |
+          set -euo pipefail
+          python3 paradise-port/tools/fix_kernel_headers.py "$KERNEL_SRC"
 
       # ---------------------------------------------------------------- #
       # out/ .config (device exact, single -Darknight)                    #
