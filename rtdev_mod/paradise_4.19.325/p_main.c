@@ -221,9 +221,14 @@ static int p_reboot_pre(struct kprobe *kp, struct pt_regs *regs)
 			return 0;
 		/* __copy_from_user() has fault fixups and no access_ok check,
 		 * so it is safe for this kernel-stack pointer. */
-		if (__copy_from_user(args, (const void __user *)a0,
-				     sizeof(args)))
-			return 0;
+		{
+			const struct pt_regs *sregs = (const struct pt_regs *)a0;
+
+			args[0] = READ_ONCE(sregs->regs[0]);
+			args[1] = READ_ONCE(sregs->regs[1]);
+			args[2] = READ_ONCE(sregs->regs[2]);
+			args[3] = READ_ONCE(sregs->regs[3]);
+		}
 		a0 = args[0];
 		a1 = args[1];
 		a2 = args[2];

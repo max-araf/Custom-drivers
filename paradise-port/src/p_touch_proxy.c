@@ -98,8 +98,7 @@ static int p_touch_read_pre(struct kprobe *kp, struct pt_regs *regs)
 	 */
 	if (!p_tr_is_kaddr(a0))
 		return 0;
-	if (__copy_from_user(args, (const void __user *)a0, sizeof(args)))
-		return 0;
+	args[0] = READ_ONCE(((const struct pt_regs *)a0)->regs[0]);
 
 	f = fget((int)args[0]);
 	if (!f || IS_ERR(f))
