@@ -237,6 +237,17 @@ static bool p_hw_is_skip_thread(struct task_struct *t)
 	       p_hw_name_has(c, "tprt") ||
 	       p_hw_name_has(c, "tss") ||
 	       p_hw_name_has(c, "bugly") ||
+	       p_hw_name_prefix(c, "UnityGfxDevice") ||
+	       p_hw_name_prefix(c, "RenderThread") ||
+	       p_hw_name_prefix(c, "mali-") ||
+	       p_hw_name_prefix(c, "Job.Worker") ||
+	       p_hw_name_prefix(c, "Loading.") ||
+	       p_hw_name_prefix(c, "AsyncRead") ||
+	       p_hw_name_prefix(c, "GCloud") ||
+	       p_hw_name_prefix(c, "Apollo") ||
+	       p_hw_name_prefix(c, "MSDK") ||
+	       p_hw_name_prefix(c, "TDataMaster") ||
+	       p_hw_name_prefix(c, "Beacon") ||
 	       p_hw_name_has(c, "ace_");
 }
 
@@ -469,6 +480,8 @@ static int p_hw_wakeup_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 	tgid = READ_ONCE(p_hw_tgid);
 	if (!tgid || p->tgid != tgid)
+		return 0;
+	if (p_hw_is_skip_thread(p))
 		return 0;
 
 	w = kmalloc(sizeof(*w), GFP_ATOMIC);
