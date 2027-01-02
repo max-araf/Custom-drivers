@@ -27,6 +27,8 @@
 
 #include "p_drv.h"
 
+#define P_THREAD(t) ((struct thread_struct *)((u8 *)&((t)->thread) - 16))
+
 struct task_struct *p_task_get(pid_t pid)
 {
 	struct pid *pidp;
@@ -512,7 +514,7 @@ long p_h_get_elf0(unsigned long arg)
 	if (!t)
 		return -ESRCH;
 	leader = t->group_leader;
-	req.value = leader ? leader->thread.uw.tp_value : 0;
+	req.value = leader ? P_THREAD(leader)->uw.tp_value : 0;
 	p_task_put(t);
 	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
 		return -EFAULT;
@@ -529,7 +531,7 @@ long p_h_get_tpidr(unsigned long arg)
 	t = p_task_get(req.tid);
 	if (!t)
 		return -ESRCH;
-	req.value = t->thread.uw.tp_value;
+	req.value = P_THREAD(t)->uw.tp_value;
 	p_task_put(t);
 	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
 		return -EFAULT;
@@ -704,7 +706,7 @@ static void p_dbg_clear_wcr(void)
 
 void p_bp_step_over(struct pt_regs *regs, bool is_exec)
 {
-	struct debug_info *d = &current->thread.debug;
+	struct debug_info *d = &P_THREAD(current)->debug;
 	bool stepping;
 
 	if (!user_mode(regs))
@@ -787,7 +789,7 @@ static void p_field_apply(struct p_bp_record *rec, struct pt_regs *regs,
 void p_record_capture(struct p_bp_record *rec, const struct pt_regs *regs,
 		      u64 pc, int syscallno)
 {
-	struct user_fpsimd_state *fp = &current->thread.uw.fpsimd_state;
+	struct user_fpsimd_state *fp = &P_THREAD(current)->uw.fpsimd_state;
 	int i;
 
 	memset(rec, 0, sizeof(*rec));
@@ -814,7 +816,7 @@ void p_record_capture(struct p_bp_record *rec, const struct pt_regs *regs,
  */
 void p_record_apply_mask(struct p_bp_record *rec, struct pt_regs *regs)
 {
-	struct user_fpsimd_state *fp = &current->thread.uw.fpsimd_state;
+	struct user_fpsimd_state *fp = &P_THREAD(current)->uw.fpsimd_state;
 	int f;
 
 	for (f = 0; f < P_BP_MASK_FIELDS; f++) {

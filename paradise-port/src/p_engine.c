@@ -33,6 +33,8 @@
 #include "p_drv.h"
 #include "p_engine.h"
 
+#define P_THREAD(t) ((struct thread_struct *)((u8 *)&((t)->thread) - 16))
+
 /* Attach-time scope filter.  For clonebp the "main thread" is the requested
  * tid; for ptebp it is the thread-group leader. */
 static bool p_eng_want_thread(struct p_eng *e, const struct p_bp_point *cfg,
@@ -54,7 +56,7 @@ static bool p_eng_want_thread(struct p_eng *e, const struct p_bp_point *cfg,
 /* Extract float bits from a general register pair and read coords. */
 static u32 p_eng_read_vreg_bits(int q)
 {
-	const struct user_fpsimd_state *fs = &current->thread.uw.fpsimd_state;
+	const struct user_fpsimd_state *fs = &P_THREAD(current)->uw.fpsimd_state;
 
 	if (q < 0 || q >= 32)
 		return 0;
