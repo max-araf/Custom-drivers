@@ -81,6 +81,14 @@ static bool p_hw_kp_perf_exit_ok;
 /* ------------------------------------------------------------------ */
 /* breakpoint handler                                                  */
 /* ------------------------------------------------------------------ */
+static bool p_mask_nonempty(const u8 *m, size_t len)
+{
+	size_t i;
+	for (i = 0; i < len; i++)
+		if (m[i]) return true;
+	return false;
+}
+
 static void p_hw_handler(struct perf_event *bp, struct perf_sample_data *data,
 			 struct pt_regs *regs)
 {
@@ -88,33 +96,37 @@ static void p_hw_handler(struct perf_event *bp, struct perf_sample_data *data,
 	struct p_bp_record rec;
 	unsigned long flags;
 	u32 i;
+	int match = -1;
 
-	if (!st)
-		return;
-	/* Teardown in progress (or done): never touch this point again. */
-	if (!atomic_inc_not_zero(&st->users))
+	if (!st || !READ_ONCE(st->active) || !atomic_inc_not_zero(&st->users))
 		return;
 
 	atomic_inc(&st->hits);
 
-	/* Fast path: the PC is already known, no register snapshot needed. */
 	spin_lock_irqsave(&st->lock, flags);
 	for (i = 0; i < st->count; i++) {
 		if (st->records[i].pc == regs->pc) {
-			st->records[i].hit_count++;
-			if (p_record_touches_fp(&st->records[i])) {
-				spin_unlock_irqrestore(&st->lock, flags);
-				p_record_fp_sync();
-				spin_lock_irqsave(&st->lock, flags);
-			}
-			p_record_apply_mask(&st->records[i], regs);
-			spin_unlock_irqrestore(&st->lock, flags);
-			goto step;
+			match = (int)i;
+			break;
 		}
+		if (st->records[i].pc == 0 && match < 0 &&
+		    p_mask_nonempty(st->records[i].mask, sizeof(st->records[i].mask)))
+			match = (int)i;
+	}
+	if (match >= 0) {
+		st->records[match].hit_count++;
+		if (p_record_touches_fp(&st->records[match])) {
+			spin_unlock_irqrestore(&st->lock, flags);
+			p_record_fp_sync();
+			spin_lock_irqsave(&st->lock, flags);
+		}
+		if ((u32)match < st->count)
+			p_record_apply_mask(&st->records[match], regs);
+		spin_unlock_irqrestore(&st->lock, flags);
+		goto step;
 	}
 	spin_unlock_irqrestore(&st->lock, flags);
 
-	/* First hit at this PC: snapshot the full register file. */
 	p_record_fp_sync();
 	p_record_capture(&rec, regs, regs->pc, -1);
 	p_mask_set_all_read(&rec);
@@ -366,9 +378,11 @@ static void p_hw_teardown_point(struct p_hw_point *pt)
 	unsigned long flags;
 	int i, j;
 
-	pt->active = false;
-	/* Close the gate: handlers that have not entered yet will bail out. */
-	atomic_set(&pt->users, 0);
+	if (!pt->active && !pt->records)
+		return;
+
+	WRITE_ONCE(pt->active, false);
+	smp_mb();
 
 	for (j = 0; j < P_HW_MAX_SLOTS; j++) {
 		struct perf_event *perf;
@@ -392,9 +406,14 @@ static void p_hw_teardown_point(struct p_hw_point *pt)
 			put_task_struct(t);
 	}
 
-	/* Drain handlers that already entered before the gate closed. */
-	for (i = 0; i < 1000 && atomic_read(&pt->users); i++)
+	/* Drain in-flight handlers/ioctls cleanly without refcount underflow. */
+	for (i = 0; i < 1000; i++) {
+		if (atomic_cmpxchg(&pt->users, 1, 0) == 1)
+			break;
+		if (atomic_read(&pt->users) == 0)
+			break;
 		msleep(1);
+	}
 
 	if (pt->records) {
 		vfree(pt->records);
@@ -520,6 +539,7 @@ long p_h_hwbp_set(unsigned long arg)
 	struct task_struct *task;
 	u32 i;
 	int ret = 0, armed = 0;
+	bool same = false;
 
 	if (copy_from_user(&u.req, (void __user *)arg, sizeof(u.req)))
 		return -EFAULT;
@@ -533,17 +553,49 @@ long p_h_hwbp_set(unsigned long arg)
 	if (u.req.point_count > P_BP_MAX_POINTS)
 		return -EINVAL;
 
-	/* Support both offset-8 (p_bp_set_req) and offset-24 (p_bp_config) layouts */
 	pts = u.req.points;
 	if (u.req.points[0].address < 0x10000ULL &&
 	    u.cfg.points[0].address >= 0x10000ULL)
 		pts = u.cfg.points;
+
+	for (i = 0; i < u.req.point_count; i++) {
+		if (pts[i].address && pts[i].type != P_BP_EMPTY &&
+		    p_bp_type_to_hw(pts[i].type) >= 0)
+			p_hw_norm_point(&pts[i]);
+	}
 
 	task = p_task_get(u.req.tgid);
 	if (!task)
 		return -ESRCH;
 
 	mutex_lock(&p_hw_mutex);
+	if (p_hw_tgid == task->tgid) {
+		same = true;
+		for (i = 0; i < P_BP_MAX_POINTS; i++) {
+			bool want = (i < u.req.point_count && pts[i].address &&
+				     pts[i].type != P_BP_EMPTY &&
+				     p_bp_type_to_hw(pts[i].type) >= 0);
+			if (want) {
+				if (!p_hw[i].active ||
+				    p_hw[i].cfg.address != pts[i].address ||
+				    p_hw[i].cfg.type != pts[i].type ||
+				    p_hw[i].cfg.length != pts[i].length ||
+				    p_hw[i].cfg.scope != pts[i].scope) {
+					same = false;
+					break;
+				}
+			} else if (p_hw[i].active) {
+				same = false;
+				break;
+			}
+		}
+	}
+	if (same) {
+		mutex_unlock(&p_hw_mutex);
+		p_task_put(task);
+		return 0;
+	}
+
 	p_hw_remove_all();
 	p_hw_tgid = 0;
 
@@ -551,33 +603,21 @@ long p_h_hwbp_set(unsigned long arg)
 		struct p_bp_point *pc = &pts[i];
 		struct p_hw_point *pt = &p_hw[i];
 
-		if (!pc->address || pc->type == P_BP_EMPTY)
-			continue;
-		if (p_bp_type_to_hw(pc->type) < 0)
+		if (!pc->address || pc->type == P_BP_EMPTY || p_bp_type_to_hw(pc->type) < 0)
 			continue;
 
-		p_hw_norm_point(pc);
-		if (!pc->address)
-			continue;
-
-		pt->records = vzalloc(P_BP_MAX_RECORDS *
-				      sizeof(struct p_bp_record));
-		if (!pt->records) {
-			ret = -ENOMEM;
-			break;
-		}
+		pt->records = vzalloc(P_BP_MAX_RECORDS * sizeof(struct p_bp_record));
+		if (!pt->records) { ret = -ENOMEM; break; }
 		spin_lock_init(&pt->lock);
 		atomic_set(&pt->hits, 0);
-		atomic_set(&pt->users, 1);/* gate open */
 		pt->cfg = *pc;
 		pt->count = 0;
-		pt->active = true;
+		atomic_set(&pt->users, 1);
+		smp_wmb();
+		WRITE_ONCE(pt->active, true);
 
 		ret = p_hw_attach_threads(pt, task, P_HW_MAX_SLOTS, false);
-		if (ret) {
-			p_hw_teardown_point(pt);
-			continue;
-		}
+		if (ret) { p_hw_teardown_point(pt); continue; }
 		armed++;
 	}
 	p_hw_tgid = armed ? task->tgid : 0;
@@ -616,8 +656,14 @@ long p_h_hwbp_get_config(unsigned long arg)
 	cfg.point_count = n;
 	mutex_unlock(&p_hw_mutex);
 
-	cfg.num_brps = 4;
-	cfg.num_wrps = 2;
+	{
+		u64 dfr0;
+		asm volatile("mrs %0, id_aa64dfr0_el1" : "=r"(dfr0));
+		cfg.num_brps = ((dfr0 >> 12) & 0xf) + 1;
+		cfg.num_wrps = ((dfr0 >> 20) & 0xf) + 1;
+		if (cfg.num_brps > 6) cfg.num_brps = 6;
+		if (cfg.num_wrps > 4) cfg.num_wrps = 4;
+	}
 
 	if (copy_to_user((void __user *)arg, &cfg, sizeof(cfg)))
 		return -EFAULT;
@@ -630,52 +676,48 @@ long p_h_hwbp_get_records(unsigned long arg)
 	struct p_hw_point *st;
 	struct p_bp_record *tmp = NULL;
 	unsigned long flags;
+	size_t bytes = 0;
+	bool used_vmalloc = false;
 	u32 n = 0, avail;
 	int ret = 0;
 
-	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
-		return -EFAULT;
-	if (req.point_index >= P_BP_MAX_POINTS || req.capacity == 0 ||
-	    req.capacity > P_BP_MAX_RECORDS || !req.records)
-		return -EINVAL;
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req))) return -EFAULT;
+	if (req.point_index >= P_BP_MAX_POINTS || !req.capacity ||
+	    req.capacity > P_BP_MAX_RECORDS || !req.records) return -EINVAL;
 
 	st = &p_hw[req.point_index];
-	mutex_lock(&p_hw_mutex);
-	if (!st->active || !st->records) {
-		mutex_unlock(&p_hw_mutex);
-		return -ENOENT;
-	}
+	if (!READ_ONCE(st->active) || !atomic_inc_not_zero(&st->users)) return -ENOENT;
+	if (!st->records) { atomic_dec(&st->users); return -ENOENT; }
+
 	spin_lock_irqsave(&st->lock, flags);
-	if (req.start_index < st->count)
-		avail = st->count - req.start_index;
-	else
-		avail = 0;
-	if (avail > req.capacity)
-		avail = req.capacity;
+	avail = (req.start_index < st->count) ? (st->count - req.start_index) : 0;
+	if (avail > req.capacity) avail = req.capacity;
 	spin_unlock_irqrestore(&st->lock, flags);
 
 	if (avail) {
-		tmp = vmalloc(avail * sizeof(struct p_bp_record));
-		if (!tmp) {
-			mutex_unlock(&p_hw_mutex);
-			return -ENOMEM;
+		bytes = avail * sizeof(struct p_bp_record);
+		if (bytes <= 32768) {
+			tmp = kmalloc(bytes, GFP_KERNEL);
+		} else {
+			tmp = vmalloc(bytes);
+			used_vmalloc = true;
 		}
+		if (!tmp) { atomic_dec(&st->users); return -ENOMEM; }
 		spin_lock_irqsave(&st->lock, flags);
-		memcpy(tmp, &st->records[req.start_index],
-		       avail * sizeof(struct p_bp_record));
+		if (req.start_index < st->count) {
+			n = st->count - req.start_index;
+			if (n > avail) n = avail;
+			memcpy(tmp, &st->records[req.start_index], n * sizeof(struct p_bp_record));
+		}
 		spin_unlock_irqrestore(&st->lock, flags);
-		n = avail;
 	}
-	mutex_unlock(&p_hw_mutex);
+	atomic_dec(&st->users);
 
-	if (n && copy_to_user((void __user *)req.records, tmp,
-			      n * sizeof(struct p_bp_record)))
+	if (n && copy_to_user((void __user *)req.records, tmp, n * sizeof(struct p_bp_record)))
 		ret = -EFAULT;
-	if (tmp)
-		vfree(tmp);
+	if (tmp) { if (used_vmalloc) vfree(tmp); else kfree(tmp); }
 	req.count = n;
-	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
-		ret = -EFAULT;
+	if (copy_to_user((void __user *)arg, &req, sizeof(req))) ret = -EFAULT;
 	return ret;
 }
 
@@ -684,37 +726,28 @@ long p_h_hwbp_set_record(unsigned long arg)
 	struct p_bp_set_record_req *req;
 	struct p_hw_point *st;
 	unsigned long flags;
-	int ret = 0;
 
-	req = vmalloc(sizeof(*req));
-	if (!req)
-		return -ENOMEM;
-	if (copy_from_user(req, (void __user *)arg, sizeof(*req))) {
-		vfree(req);
-		return -EFAULT;
+	req = kmalloc(sizeof(*req), GFP_KERNEL);
+	if (!req) return -ENOMEM;
+	if (copy_from_user(req, (void __user *)arg, sizeof(*req))) { kfree(req); return -EFAULT; }
+	if (req->point_index >= P_BP_MAX_POINTS || req->record_index >= P_BP_MAX_RECORDS) {
+		kfree(req); return -EINVAL;
 	}
-	if (req->point_index >= P_BP_MAX_POINTS ||
-	    req->record_index >= P_BP_MAX_RECORDS) {
-		vfree(req);
-		return -EINVAL;
-	}
+	if (req->record.pc && !(req->record.pc & (1ULL << 55)))
+		req->record.pc &= 0x00ffffffffffffffULL;
 
 	st = &p_hw[req->point_index];
-	mutex_lock(&p_hw_mutex);
-	if (!st->active || !st->records) {
-		mutex_unlock(&p_hw_mutex);
-		vfree(req);
-		return -ENOENT;
-	}
+	if (!READ_ONCE(st->active) || !atomic_inc_not_zero(&st->users)) { kfree(req); return -ENOENT; }
+	if (!st->records) { atomic_dec(&st->users); kfree(req); return -ENOENT; }
+
 	spin_lock_irqsave(&st->lock, flags);
 	st->records[req->record_index] = req->record;
-	if (st->count <= req->record_index)
-		st->count = req->record_index + 1;
+	if (st->count <= req->record_index) st->count = req->record_index + 1;
 	spin_unlock_irqrestore(&st->lock, flags);
-	mutex_unlock(&p_hw_mutex);
 
-	vfree(req);
-	return ret;
+	atomic_dec(&st->users);
+	kfree(req);
+	return 0;
 }
 
 long p_h_hwbp_clear_records(unsigned long arg)

@@ -232,18 +232,20 @@ static u64 p_va_to_pa(struct mm_struct *mm, u64 va, u64 *avail)
 	return ~0ULL;
 }
 
-static int p_mm_read(struct mm_struct *mm, u64 addr, void *dst, u64 size)
+static inline u64 p_untag_addr(u64 addr)
+{
+	if (!(addr & (1ULL << 55)))
+		addr &= 0x00ffffffffffffffULL;
+	return addr;
+}
+
+static int p_mm_read_locked(struct mm_struct *mm, u64 addr, void *dst, u64 size)
 {
 	u64 done = 0;
-
+	addr = p_untag_addr(addr);
 	while (done < size) {
-		u64 avail = 0, pa, n;
-
-		down_read(&mm->mmap_sem);
-		pa = p_va_to_pa(mm, addr + done, &avail);
-		up_read(&mm->mmap_sem);
-		if (pa == ~0ULL)
-			return -EIO;
+		u64 avail = 0, pa = p_va_to_pa(mm, addr + done, &avail), n;
+		if (pa == ~0ULL) return -EIO;
 		n = min_t(u64, avail, size - done);
 		memcpy((u8 *)dst + done, __va(pa), n);
 		done += n;
@@ -251,23 +253,36 @@ static int p_mm_read(struct mm_struct *mm, u64 addr, void *dst, u64 size)
 	return 0;
 }
 
-static int p_mm_write(struct mm_struct *mm, u64 addr, const void *src, u64 size)
+static int p_mm_write_locked(struct mm_struct *mm, u64 addr, const void *src, u64 size)
 {
 	u64 done = 0;
-
+	addr = p_untag_addr(addr);
 	while (done < size) {
-		u64 avail = 0, pa, n;
-
-		down_read(&mm->mmap_sem);
-		pa = p_va_to_pa(mm, addr + done, &avail);
-		up_read(&mm->mmap_sem);
-		if (pa == ~0ULL)
-			return -EIO;
+		u64 avail = 0, pa = p_va_to_pa(mm, addr + done, &avail), n;
+		if (pa == ~0ULL) return -EIO;
 		n = min_t(u64, avail, size - done);
 		memcpy(__va(pa), (const u8 *)src + done, n);
 		done += n;
 	}
 	return 0;
+}
+
+static int p_mm_read(struct mm_struct *mm, u64 addr, void *dst, u64 size)
+{
+	int ret;
+	down_read(&mm->mmap_sem);
+	ret = p_mm_read_locked(mm, addr, dst, size);
+	up_read(&mm->mmap_sem);
+	return ret;
+}
+
+static int p_mm_write(struct mm_struct *mm, u64 addr, const void *src, u64 size)
+{
+	int ret;
+	down_read(&mm->mmap_sem);
+	ret = p_mm_write_locked(mm, addr, src, size);
+	up_read(&mm->mmap_sem);
+	return ret;
 }
 
 /* Take a reference on the struct page backing @va, without faulting. */
@@ -295,55 +310,42 @@ static long p_mem_xfer(u32 pid, u64 addr, u64 ubuf, u64 size, bool write)
 {
 	struct task_struct *task;
 	struct mm_struct *mm;
+	u8 sbuf[256];
 	void *kbuf;
 	u64 done = 0;
 	int ret = 0;
 	const size_t chunk = 0x10000;
 
-	if (!addr || !ubuf || !size)
-		return -EINVAL;
-	if (size > (64ull << 20))
-		return -EINVAL;
-
+	if (!addr || !ubuf || !size || size > (64ull << 20)) return -EINVAL;
 	task = p_task_get(pid);
-	if (!task)
-		return -ESRCH;
+	if (!task) return -ESRCH;
 	mm = get_task_mm(task);
 	p_task_put(task);
-	if (!mm)
-		return -ESRCH;
+	if (!mm) return -ESRCH;
 
-	kbuf = kmalloc(chunk, GFP_KERNEL);
-	if (!kbuf) {
-		mmput(mm);
-		return -ENOMEM;
+	if (size <= sizeof(sbuf)) {
+		kbuf = sbuf;
+	} else {
+		kbuf = kmalloc(min_t(u64, chunk, size), GFP_KERNEL);
+		if (!kbuf) { mmput(mm); return -ENOMEM; }
 	}
 
 	while (done < size) {
-		size_t n = min_t(u64, chunk, size - done);
-
+		size_t n = min_t(u64, (kbuf == sbuf) ? sizeof(sbuf) : chunk, size - done);
 		if (write) {
-			if (copy_from_user(kbuf, (void __user *)(ubuf + done), n)) {
-				ret = -EFAULT;
-				break;
-			}
+			if (copy_from_user(kbuf, (void __user *)(ubuf + done), n)) { ret = -EFAULT; break; }
 			ret = p_mm_write(mm, addr + done, kbuf, n);
 		} else {
 			ret = p_mm_read(mm, addr + done, kbuf, n);
-			if (!ret &&
-			    copy_to_user((void __user *)(ubuf + done), kbuf, n))
-				ret = -EFAULT;
+			if (!ret && copy_to_user((void __user *)(ubuf + done), kbuf, n)) ret = -EFAULT;
 		}
-		if (ret)
-			break;
+		if (ret) break;
 		done += n;
 	}
 
-	kfree(kbuf);
+	if (kbuf != sbuf) kfree(kbuf);
 	mmput(mm);
-	if (ret)
-		return ret;
-	return done == size ? 0 : -EIO;
+	return ret ? ret : (done == size ? 0 : -EIO);
 }
 
 long p_h_read(unsigned long arg)
@@ -367,76 +369,59 @@ long p_h_write(unsigned long arg)
 long p_h_read_batch(unsigned long arg)
 {
 	struct p_batch_req req;
-	struct p_batch_item *items = NULL;
+	struct p_batch_item sitems[16], *items = NULL;
 	struct task_struct *task;
 	struct mm_struct *mm;
-	u8 *tmp = NULL;
+	u8 stmp[256], *tmp = NULL;
 	u64 total = 0;
 	u32 i;
 	int ret = 0;
 
-	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
-		return -EFAULT;
-	if (req.count == 0 || req.count > P_MAX_BATCH_READ)
-		return -EINVAL;
-	if (!req.items || !req.buf)
-		return -EINVAL;
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req))) return -EFAULT;
+	if (!req.count || req.count > P_MAX_BATCH_READ || !req.items || !req.buf) return -EINVAL;
 
-	items = memdup_user((void __user *)req.items,
-			    sizeof(*items) * req.count);
-	if (IS_ERR(items))
-		return PTR_ERR(items);
+	if (req.count <= ARRAY_SIZE(sitems)) {
+		if (copy_from_user(sitems, (void __user *)req.items, sizeof(*items) * req.count)) return -EFAULT;
+		items = sitems;
+	} else {
+		items = memdup_user((void __user *)req.items, sizeof(*items) * req.count);
+		if (IS_ERR(items)) return PTR_ERR(items);
+	}
 
 	for (i = 0; i < req.count; i++) {
-		if (!items[i].size) {
-			ret = -EINVAL;
-			goto out;
-		}
+		if (!items[i].size) { ret = -EINVAL; goto out; }
 		total += items[i].size;
-		if (total > P_BATCH_DATA_SIZE) {
-			ret = -EINVAL;
-			goto out;
-		}
+		if (total > P_BATCH_DATA_SIZE) { ret = -EINVAL; goto out; }
 	}
-	if (req.len < total) {
-		ret = -EINVAL;
-		goto out;
-	}
+	if (req.len < total) { ret = -EINVAL; goto out; }
 
 	task = p_task_get(req.pid);
-	if (!task) {
-		ret = -ESRCH;
-		goto out;
-	}
+	if (!task) { ret = -ESRCH; goto out; }
 	mm = get_task_mm(task);
 	p_task_put(task);
-	if (!mm) {
-		ret = -ESRCH;
-		goto out;
-	}
+	if (!mm) { ret = -ESRCH; goto out; }
 
-	tmp = kzalloc(total, GFP_KERNEL);
-	if (!tmp) {
-		ret = -ENOMEM;
-		mmput(mm);
-		goto out;
+	if (total <= sizeof(stmp)) {
+		tmp = stmp;
+		memset(tmp, 0, total);
+	} else {
+		tmp = kzalloc(total, GFP_KERNEL);
+		if (!tmp) { ret = -ENOMEM; mmput(mm); goto out; }
 	}
 
 	total = 0;
+	down_read(&mm->mmap_sem);
 	for (i = 0; i < req.count; i++) {
-		if (p_mm_read(mm, items[i].addr, tmp + total,
-			      items[i].size)) {
-			ret = -EIO;
-			break;
-		}
+		if (p_mm_read_locked(mm, items[i].addr, tmp + total, items[i].size)) { ret = -EIO; break; }
 		total += items[i].size;
 	}
+	up_read(&mm->mmap_sem);
 	mmput(mm);
-	if (!ret && copy_to_user((void __user *)req.buf, tmp, total))
-		ret = -EFAULT;
-	kfree(tmp);
+
+	if (!ret && copy_to_user((void __user *)req.buf, tmp, total)) ret = -EFAULT;
+	if (tmp != stmp) kfree(tmp);
 out:
-	kfree(items);
+	if (items != sitems) kfree(items);
 	return ret;
 }
 
@@ -652,8 +637,8 @@ bool p_record_touches_fp(const struct p_bp_record *rec)
  * clears TIF_SINGLESTEP - so no SIGTRAP is ever delivered to the game.
  */
 #define P_SPSR_SS		(1UL << 21)	/* DBG_SPSR_SS */
-#define P_DBG_BCR_MAX		4
-#define P_DBG_WCR_MAX		2
+#define P_DBG_BCR_MAX		6
+#define P_DBG_WCR_MAX		4
 
 /* Number of implemented debug registers from ID_AA64DFR0_EL1 (clamped). */
 static u32 p_dbg_reg_count(u32 shift, u32 max)
@@ -687,6 +672,14 @@ static void p_dbg_clear_bcr(void)
 		asm volatile("mrs %0, dbgbcr3_el1" : "=r"(v));
 		asm volatile("msr dbgbcr3_el1, %0" :: "r"(v & ~1UL));
 	}
+	if (n > 4) {
+		asm volatile("mrs %0, dbgbcr4_el1" : "=r"(v));
+		asm volatile("msr dbgbcr4_el1, %0" :: "r"(v & ~1UL));
+	}
+	if (n > 5) {
+		asm volatile("mrs %0, dbgbcr5_el1" : "=r"(v));
+		asm volatile("msr dbgbcr5_el1, %0" :: "r"(v & ~1UL));
+	}
 }
 
 static void p_dbg_clear_wcr(void)
@@ -701,6 +694,14 @@ static void p_dbg_clear_wcr(void)
 	if (n > 1) {
 		asm volatile("mrs %0, dbgwcr1_el1" : "=r"(v));
 		asm volatile("msr dbgwcr1_el1, %0" :: "r"(v & ~1UL));
+	}
+	if (n > 2) {
+		asm volatile("mrs %0, dbgwcr2_el1" : "=r"(v));
+		asm volatile("msr dbgwcr2_el1, %0" :: "r"(v & ~1UL));
+	}
+	if (n > 3) {
+		asm volatile("mrs %0, dbgwcr3_el1" : "=r"(v));
+		asm volatile("msr dbgwcr3_el1, %0" :: "r"(v & ~1UL));
 	}
 }
 
