@@ -512,24 +512,34 @@ static void p_hw_norm_point(struct p_bp_point *pc)
 
 long p_h_hwbp_set(unsigned long arg)
 {
-	struct p_bp_set_req req;
+	union {
+		struct p_bp_set_req req;
+		struct p_bp_config cfg;
+	} u;
+	struct p_bp_point *pts;
 	struct task_struct *task;
 	u32 i;
 	int ret = 0, armed = 0;
 
-	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+	if (copy_from_user(&u.req, (void __user *)arg, sizeof(u.req)))
 		return -EFAULT;
-	if (req.point_count == 0) {
+	if (u.req.point_count == 0) {
 		mutex_lock(&p_hw_mutex);
 		p_hw_remove_all();
 		p_hw_tgid = 0;
 		mutex_unlock(&p_hw_mutex);
 		return 0;
 	}
-	if (req.point_count > P_BP_MAX_POINTS)
+	if (u.req.point_count > P_BP_MAX_POINTS)
 		return -EINVAL;
 
-	task = p_task_get(req.tgid);
+	/* Support both offset-8 (p_bp_set_req) and offset-24 (p_bp_config) layouts */
+	pts = u.req.points;
+	if (u.req.points[0].address < 0x10000ULL &&
+	    u.cfg.points[0].address >= 0x10000ULL)
+		pts = u.cfg.points;
+
+	task = p_task_get(u.req.tgid);
 	if (!task)
 		return -ESRCH;
 
@@ -537,8 +547,8 @@ long p_h_hwbp_set(unsigned long arg)
 	p_hw_remove_all();
 	p_hw_tgid = 0;
 
-	for (i = 0; i < req.point_count; i++) {
-		struct p_bp_point *pc = &req.points[i];
+	for (i = 0; i < u.req.point_count; i++) {
+		struct p_bp_point *pc = &pts[i];
 		struct p_hw_point *pt = &p_hw[i];
 
 		if (!pc->address || pc->type == P_BP_EMPTY)
