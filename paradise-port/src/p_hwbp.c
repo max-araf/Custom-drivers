@@ -480,6 +480,36 @@ static int p_hw_perf_exit_pre(struct kprobe *kp, struct pt_regs *regs)
 /* ------------------------------------------------------------------ */
 /* ioctls                                                              */
 /* ------------------------------------------------------------------ */
+static void p_hw_norm_point(struct p_bp_point *pc)
+{
+	/* Strip Android 14 TBI/Scudo top-byte tag so 4.19 hw_breakpoint accepts it */
+	if (!(pc->address & (1ULL << 55)))
+		pc->address &= 0x00ffffffffffffffULL;
+
+	if (pc->scope > P_BP_ALL_THREADS)
+		pc->scope = P_BP_MAIN_THREAD;
+
+	if (pc->type == P_BP_EXECUTE) {
+		pc->address &= ~3ULL;
+		pc->length = 4;
+	} else {
+		if (pc->length == 0)
+			pc->length = 4;
+		else if (pc->length <= 1)
+			pc->length = 1;
+		else if (pc->length <= 2)
+			pc->length = 2;
+		else if (pc->length <= 4)
+			pc->length = 4;
+		else
+			pc->length = 8;
+
+		/* ARM64 watchpoints cannot cross an 8-byte boundary */
+		if ((pc->address & 7ULL) + pc->length > 8ULL)
+			pc->address &= ~((u64)pc->length - 1ULL);
+	}
+}
+
 long p_h_hwbp_set(unsigned long arg)
 {
 	struct p_bp_set_req req;
@@ -489,7 +519,14 @@ long p_h_hwbp_set(unsigned long arg)
 
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
-	if (req.point_count == 0 || req.point_count > P_BP_MAX_POINTS)
+	if (req.point_count == 0) {
+		mutex_lock(&p_hw_mutex);
+		p_hw_remove_all();
+		p_hw_tgid = 0;
+		mutex_unlock(&p_hw_mutex);
+		return 0;
+	}
+	if (req.point_count > P_BP_MAX_POINTS)
 		return -EINVAL;
 
 	task = p_task_get(req.tgid);
@@ -504,21 +541,14 @@ long p_h_hwbp_set(unsigned long arg)
 		struct p_bp_point *pc = &req.points[i];
 		struct p_hw_point *pt = &p_hw[i];
 
-		if (!pc->address || pc->length < 1 || pc->length > 8 ||
-		    pc->scope > P_BP_ALL_THREADS) {
-			ret = -EINVAL;
-			break;
-		}
-		if (p_bp_type_to_hw(pc->type) < 0) {
-			ret = -EINVAL;
-			break;
-		}
-		/* an execute breakpoint must be 4-byte aligned, length 4 */
-		if (pc->type == P_BP_EXECUTE &&
-		    ((pc->address & 3) || pc->length != 4)) {
-			ret = -EINVAL;
-			break;
-		}
+		if (!pc->address || pc->type == P_BP_EMPTY)
+			continue;
+		if (p_bp_type_to_hw(pc->type) < 0)
+			continue;
+
+		p_hw_norm_point(pc);
+		if (!pc->address)
+			continue;
 
 		pt->records = vzalloc(P_BP_MAX_RECORDS *
 				      sizeof(struct p_bp_record));
@@ -528,24 +558,19 @@ long p_h_hwbp_set(unsigned long arg)
 		}
 		spin_lock_init(&pt->lock);
 		atomic_set(&pt->hits, 0);
-		atomic_set(&pt->users, 1);	/* gate open */
+		atomic_set(&pt->users, 1);/* gate open */
 		pt->cfg = *pc;
 		pt->count = 0;
 		pt->active = true;
 
 		ret = p_hw_attach_threads(pt, task, P_HW_MAX_SLOTS, false);
 		if (ret) {
-			/*
-			 * This point could not be armed at all (for example the
-			 * 5th execute point on a 4-BRP core).  Keep the ones
-			 * that did arm instead of failing the whole request.
-			 */
 			p_hw_teardown_point(pt);
 			continue;
 		}
 		armed++;
 	}
-	p_hw_tgid = armed ? req.tgid : 0;
+	p_hw_tgid = armed ? task->tgid : 0;
 	mutex_unlock(&p_hw_mutex);
 	p_task_put(task);
 
